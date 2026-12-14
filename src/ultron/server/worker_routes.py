@@ -51,7 +51,12 @@ class WorkerResolveRequest(BaseModel):
 
 def _manager(request: Request):
     manager = getattr(request.app.state, "worker_manager", None)
-    return manager if manager is not None else get_worker_manager()
+    if manager is None:
+        manager = get_worker_manager()
+        # Bind the app to the process manager on first use. The approval
+        # routes then share its store and its task-event mirror.
+        request.app.state.worker_manager = manager
+    return manager
 
 
 def _check(request: Request, *, json_body: bool = False) -> None:
@@ -165,6 +170,21 @@ def get_worker_events(
     except Exception as exc:  # noqa: BLE001
         raise _http_error(exc) from exc
     return {"task_id": task_id, "events": events, "count": len(events)}
+
+
+@router.get("/tasks/{task_id}/messages")
+def get_worker_messages(
+    task_id: str,
+    request: Request,
+    limit: int = Query(default=200, ge=1, le=1000),
+) -> dict[str, Any]:
+    """The structured protocol log for one task."""
+    _check(request)
+    try:
+        messages = _manager(request).worker_messages(task_id, limit=limit)
+    except Exception as exc:  # noqa: BLE001
+        raise _http_error(exc) from exc
+    return {"task_id": task_id, "messages": messages, "count": len(messages)}
 
 
 @router.get("/tasks/{task_id}/result")

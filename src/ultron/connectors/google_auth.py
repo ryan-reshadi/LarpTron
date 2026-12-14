@@ -109,6 +109,14 @@ def call_with_refresh(
     end here; transient 5xx / timeout retries belong further up the stack.
     """
     token = current_access_token(credentials_path)
+    if not token:
+        # Without a token the call would build an empty "Bearer " header and
+        # fail inside httpx with a protocol error that says nothing about the
+        # missing credentials. Fail at the source instead.
+        raise GoogleAuthError(
+            f"No Google access token at {credentials_path}; "
+            "re-run the connector OAuth flow."
+        )
     try:
         return api_fn(token, *args, **kwargs)
     except httpx.HTTPStatusError as exc:

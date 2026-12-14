@@ -14,6 +14,26 @@ from ultron.skills.tool_adapter import SkillTool
 from ultron.system import SystemBuilder
 
 
+@pytest.fixture(autouse=True)
+def _register_live_dependencies():
+    """Restore the engine and agent registration the harness clears.
+
+    ``tests/conftest.py`` clears every registry before each test. Production
+    imports register the built-in engine and agent classes once, so these live
+    tests must re-register Ollama and ``simple`` or they fail with a misleading
+    "not registered" error before they ever reach the machine-level requirement
+    (installed skills and a real model).
+    """
+    from ultron.agents.simple import SimpleAgent
+    from ultron.core.registry import AgentRegistry, EngineRegistry
+    from ultron.engine.ollama import OllamaEngine
+
+    if not EngineRegistry.contains("ollama"):
+        EngineRegistry.register_value("ollama", OllamaEngine)
+    if not AgentRegistry.contains("simple"):
+        AgentRegistry.register_value("simple", SimpleAgent)
+
+
 @pytest.mark.live
 class TestSkillSystemIntegration:
     """Integration tests verifying skills flow end-to-end with a real engine."""

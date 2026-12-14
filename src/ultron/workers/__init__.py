@@ -1,7 +1,8 @@
 """Provider-independent worker management for OpenUltron.
 
-Only the fake worker is registered. Real Freebuff execution stays disabled in
-this stage; see ``docs`` and the Stage D report for the reason.
+Two providers are registered: the deterministic ``fake`` worker and the
+plan-driven ``local`` protocol worker. Real Freebuff execution stays disabled
+in this stage; see ``docs`` and the Stage D report for the reason.
 """
 
 from __future__ import annotations
@@ -29,7 +30,9 @@ from ultron.workers.base import (
     WorkerStatus,
     WorkerUnavailable,
 )
+from ultron.workers.channel import ProtocolClient
 from ultron.workers.fake import FakeWorker
+from ultron.workers.local import LocalProtocolWorker
 from ultron.workers.manager import WorkerManager
 from ultron.workers.ownership import (
     ExecutionIdentity,
@@ -43,6 +46,19 @@ from ultron.workers.projects import (
     ProjectRegistry,
     UnregisteredProject,
 )
+from ultron.workers.protocol import (
+    CorrelationError,
+    Envelope,
+    MalformedMessage,
+    MessageTooLarge,
+    MessageType,
+    ProtocolError,
+    RoundLimitExceeded,
+    UnknownMessageType,
+    UnsupportedVersion,
+    WorkerProtocol,
+    parse_message,
+)
 from ultron.workers.registry import WorkerRegistry
 from ultron.workers.store import TaskRecord, WorkerStore
 from ultron.workers.verification import Verification, verify_result
@@ -52,9 +68,14 @@ _DEFAULT_MANAGER: WorkerManager | None = None
 
 
 def build_registry() -> WorkerRegistry:
-    """The providers allowed in this stage. Add future providers here."""
+    """The providers enabled in this stage. Add future providers here.
+
+    ``fake`` is the deterministic test double. ``local`` is the production
+    protocol provider: real broker calls, no model, no external account.
+    """
     registry = WorkerRegistry()
     registry.register(FakeWorker())
+    registry.register(LocalProtocolWorker())
     return registry
 
 
@@ -104,31 +125,43 @@ def reset_worker_manager() -> None:
 
 
 __all__ = [
+    "CorrelationError",
     "DelegationDisabled",
+    "Envelope",
     "ExecutionIdentity",
     "FileChange",
     "FakeWorker",
     "InvalidProjectPath",
     "InvalidTransition",
+    "LocalProtocolWorker",
+    "MalformedMessage",
+    "MessageTooLarge",
+    "MessageType",
     "OwnerIdentity",
     "ProcessInspector",
     "ProjectRegistry",
+    "ProtocolClient",
+    "ProtocolError",
     "PsutilInspector",
     "ResultNotReady",
     "ReviewStatus",
+    "RoundLimitExceeded",
     "TaskNotFound",
     "TaskRecord",
     "TaskSpec",
     "TaskStatus",
     "TaskWorker",
     "TestReport",
+    "UnknownMessageType",
     "UnknownProvider",
     "UnregisteredProject",
+    "UnsupportedVersion",
     "Verification",
     "WorkerBusy",
     "WorkerError",
     "WorkerEvent",
     "WorkerManager",
+    "WorkerProtocol",
     "WorkerRegistry",
     "WorkerResult",
     "WorkerShuttingDown",
@@ -139,6 +172,7 @@ __all__ = [
     "build_registry",
     "get_worker_manager",
     "identify_workspace_owner",
+    "parse_message",
     "reset_worker_manager",
     "set_worker_manager",
     "verify_result",

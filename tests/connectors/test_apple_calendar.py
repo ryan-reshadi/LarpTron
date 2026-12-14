@@ -74,7 +74,7 @@ def test_timezone_is_converted_before_display(tmp_path):
 
     document = list(AppleCalendarConnector(db_path=str(db)).sync())[0]
     local_start = start.astimezone(ZoneInfo("America/Los_Angeles"))
-    assert local_start.strftime("%-I:%M %p") in document.content
+    assert local_start.strftime("%I:%M %p").lstrip("0") in document.content
     assert document.metadata["start"] == local_start.isoformat()
 
 

@@ -1,7 +1,7 @@
 """Provider registry.
 
-Providers are identified by a stable string (``fake`` today). Adding a
-provider never requires changing the manager.
+Providers are identified by a stable string (``fake`` and ``local`` today).
+Adding a provider never requires changing the manager.
 """
 
 from __future__ import annotations

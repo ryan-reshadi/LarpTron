@@ -58,6 +58,7 @@ from ultron.workers.base import (
     WorkerEvent,
     WorkerShuttingDown,
 )
+from ultron.workers.channel import ProtocolClient
 from ultron.workers.ownership import (
     ExecutionIdentity,
     OwnerIdentity,
@@ -125,6 +126,7 @@ class WorkerManager:
         self._policy_check = policy_check
         self._process_inspector = process_inspector or PsutilInspector()
         self._approvals: Any = None
+        self._protocol: Any = None
         self._lock = threading.RLock()
         self._review_lock = threading.RLock()
         # Every live execution thread, by task id, and the tasks that hold a
@@ -417,7 +419,19 @@ class WorkerManager:
                         return
                 self._sink(task_id)(event)
 
-            worker_task_id = worker.submit(spec, sink)
+            # Give the provider its only door to OpenUltron: a channel bound
+            # to this task. It is unbound when submit() returns, so a provider
+            # cannot keep acting after the manager has stopped driving it.
+            channel = ProtocolClient(self, task_id, provider=task.provider)
+            bind = getattr(worker, "bind_protocol", None)
+            if callable(bind):
+                bind(task_id, channel)
+            try:
+                worker_task_id = worker.submit(spec, sink)
+            finally:
+                unbind = getattr(worker, "unbind_protocol", None)
+                if callable(unbind):
+                    unbind(task_id)
             if not isinstance(worker_task_id, str) or not worker_task_id:
                 raise WorkerError("worker returned an empty task id")
             with self._lock:
@@ -523,6 +537,7 @@ class WorkerManager:
             )
             self._release(task_id)
             self._release_slot_if_done_locked(task_id)
+            self._settle_task_approvals(task_id)
 
     def _spec_for(self, task: TaskRecord) -> TaskSpec:
         metadata = dict(task.metadata or {})
@@ -742,6 +757,7 @@ class WorkerManager:
             )
             self._release(task_id)
             self._release_slot_if_done_locked(task_id)
+            self._settle_task_approvals(task_id)
 
     def _collect_result(
         self, provider: str, worker_id: str | None
@@ -780,6 +796,7 @@ class WorkerManager:
             )
             self._release(task_id)
             self._release_slot_if_done_locked(task_id)
+            self._settle_task_approvals(task_id)
 
     def _on_timeout(self, task_id: str) -> None:
         with self._lock:
@@ -836,6 +853,7 @@ class WorkerManager:
                     event_type="cancelled",
                     message="cancelled before assignment",
                 )
+                self._settle_task_approvals(task_id)
                 return self.status(task_id)
             if task.status is TaskStatus.ASSIGNED and task_id not in self._slots:
                 if task_id in self._queued:
@@ -848,6 +866,7 @@ class WorkerManager:
                 )
                 self._release(task_id)
                 self._release_slot_if_done_locked(task_id)
+                self._settle_task_approvals(task_id)
                 return self.status(task_id)
             self.store.update_task(task_id, status=TaskStatus.CANCELLING)
             self.store.append_event(
@@ -900,6 +919,7 @@ class WorkerManager:
                     )
                     self._release(task_id)
                     self._release_slot_if_done_locked(task_id)
+                    self._settle_task_approvals(task_id)
                 elif (
                     current.worker_task_id is None
                     and task_id not in self._slots
@@ -913,6 +933,7 @@ class WorkerManager:
                     )
                     self._release(task_id)
                     self._release_slot_if_done_locked(task_id)
+                    self._settle_task_approvals(task_id)
         return self.status(task_id)
 
     def resolve_reconciliation(
@@ -988,6 +1009,7 @@ class WorkerManager:
         )
         self._release(task.id)
         self._release_slot_if_done_locked(task.id)
+        self._settle_task_approvals(task.id)
         return self.status(task.id)
 
     def _ensure_open(self) -> None:
@@ -1007,7 +1029,7 @@ class WorkerManager:
         task = self.store.require_task(task_id)
         latest = self.store.latest_event(task_id)
         lease = self.store.get_lease(task_id)
-        return {
+        data = {
             **self._status_data(task),
             "latest_event": latest,
             "result_available": task.result is not None,
@@ -1015,6 +1037,98 @@ class WorkerManager:
             "lease": lease.to_dict() if lease else None,
             "manager_instance": self.instance_id,
         }
+        data.update(self._display_fields(task))
+        return data
+
+    def _display_fields(
+        self,
+        task: TaskRecord,
+        attention: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        """The derived approval state, shared by status and list views."""
+        if task.status in TERMINAL_STATUSES:
+            return {}
+        waiting = (
+            self._task_approvals(task.id) if attention is None else attention
+        )
+        if not waiting:
+            return {}
+        return {
+            "display_state": "waiting_for_approval",
+            "pending_approvals": waiting,
+        }
+
+    def _task_approvals(self, task_id: str) -> list[dict[str, Any]]:
+        return self._broker_attention().get(task_id, [])
+
+    def _broker_attention(self) -> dict[str, list[dict[str, Any]]]:
+        """Pending broker approvals grouped by task. Read-only.
+
+        The approval store is only read when one already exists for this
+        manager; a status query never creates a database as a side effect.
+        """
+        store = self._approvals
+        if store is None and self._approval_factory is not None:
+            try:
+                with self._review_lock:
+                    if self._approvals is None:
+                        self._approvals = self._approval_factory()
+                    store = self._approvals
+            except Exception:  # noqa: BLE001 - status must not fail
+                return {}
+        if store is None:
+            return {}
+        try:
+            pending = store.list_pending()
+        except Exception:  # noqa: BLE001
+            logger.debug("approval lookup failed", exc_info=True)
+            return {}
+        grouped: dict[str, list[dict[str, Any]]] = {}
+        for action in pending:
+            payload = getattr(action, "payload", {}) or {}
+            task_id = str(payload.get("task_id") or "")
+            if not task_id:
+                continue
+            grouped.setdefault(task_id, []).append(
+                {
+                    "id": action.id,
+                    "description": action.description,
+                    "operation": (
+                        f"{payload.get('service')}.{payload.get('operation')}"
+                        if payload.get("service") and payload.get("operation")
+                        else "broker_operation"
+                    ),
+                    "expires_at": action.expires_at,
+                    "status": action.status,
+                }
+            )
+        return grouped
+
+    def _settle_task_approvals(self, task_id: str) -> None:
+        """Deny live approvals bound to a task that has ended.
+
+        A person must not be asked to approve an action for a task that can
+        never resume. Only pending or approved rows can be denied; an approval
+        that is already executing is left alone.
+        """
+        store = self._approvals
+        if store is None:
+            return
+        try:
+            pending = store.list_pending()
+        except Exception:  # noqa: BLE001 - settling is best effort
+            logger.debug("approval settle lookup failed", exc_info=True)
+            return
+        for action in pending:
+            payload = getattr(action, "payload", {}) or {}
+            if str(payload.get("task_id") or "") != task_id:
+                continue
+            try:
+                store.deny_action(action.id)
+            except Exception:  # noqa: BLE001
+                logger.debug(
+                    "could not settle approval %s", action.id, exc_info=True
+                )
 
     def list_tasks(
         self,
@@ -1026,10 +1140,14 @@ class WorkerManager:
         self._ensure_open()
         tasks = self.store.list_tasks(status=status, limit=limit, offset=offset)
         actions = self._approval_batch(tasks)
+        attention = self._broker_attention()
         out = []
         for task in tasks:
             self._sync_review(task, actions=actions)
-            out.append(self._status_data(self.store.require_task(task.id)))
+            task = self.store.require_task(task.id)
+            data = self._status_data(task)
+            data.update(self._display_fields(task, attention.get(task.id)))
+            out.append(data)
         return out
 
     @staticmethod
@@ -1082,6 +1200,66 @@ class WorkerManager:
         result = self.result(task_id)
         changes = result.get("files_changed")
         return changes if isinstance(changes, list) else []
+
+    # -- structured worker protocol ------------------------------------
+    def _protocol_handler(self) -> Any:
+        """One protocol handler per manager, sharing the broker and store."""
+        with self._lock:
+            if self._protocol is None:
+                from ultron.broker import get_broker
+                from ultron.workers.protocol import WorkerProtocol
+
+                self._protocol = WorkerProtocol(
+                    self.store, get_broker(), self._approval_store()
+                )
+            return self._protocol
+
+    def ingest_worker_message(
+        self,
+        task_id: str,
+        message: Any,
+        *,
+        spawn_subtasks: bool = False,
+    ) -> dict[str, Any]:
+        """Validate, record and act on one structured worker message.
+
+        This is the only entry point a provider adapter needs. It is not an
+        HTTP endpoint: a worker cannot call it directly. The response is meant
+        to be delivered back to the worker.
+        """
+        self._ensure_open()
+        self.store.require_task(task_id)
+        return self._protocol_handler().handle(
+            task_id,
+            message,
+            spawn=self._spawn_subtask if spawn_subtasks else None,
+        )
+
+    def _spawn_subtask(
+        self, subtask: Mapping[str, Any], parent_id: str
+    ) -> dict[str, Any]:
+        parent = self.store.require_task(parent_id)
+        metadata: dict[str, Any] = {"parent_task_id": parent_id}
+        depends = subtask.get("depends_on")
+        if isinstance(depends, (list, tuple)) and depends:
+            metadata["depends_on"] = list(depends)
+        return self.create_and_submit(
+            title=str(subtask.get("title") or "subtask"),
+            description=str(subtask.get("description") or ""),
+            project_path=parent.project_path,
+            provider=parent.provider,
+            priority=parent.priority,
+            metadata=metadata,
+            review_required=parent.review_status is ReviewStatus.REVIEW_REQUIRED,
+        )
+
+    def worker_messages(
+        self, task_id: str, *, limit: int = 200
+    ) -> list[dict[str, Any]]:
+        """The stored protocol message log for one task."""
+        self._ensure_open()
+        self.store.require_task(task_id)
+        return self.store.list_worker_messages(task_id, limit=limit)
 
     # -- review / approval ---------------------------------------------
     def request_review(self, task_id: str) -> dict[str, Any]:
@@ -1317,6 +1495,33 @@ class WorkerManager:
         )
         return None
 
+    def approval_store(self) -> Any:
+        """The approval store this manager uses, for the approval routes."""
+        return self._approval_store()
+
+    def approval_status(self, approval_id: str) -> dict[str, Any]:
+        """Read one approval's state for a running provider. No model call."""
+        self._ensure_open()
+        action = self._approval_store().get_action(approval_id)
+        if action is None:
+            raise WorkerError(f"unknown approval {approval_id}")
+        from ultron.tools.approval_store import action_is_expired
+
+        payload = dict(getattr(action, "payload", {}) or {})
+        operation = (
+            f"{payload.get('service')}.{payload.get('operation')}"
+            if payload.get("service") and payload.get("operation")
+            else ""
+        )
+        return {
+            "id": action.id,
+            "status": action.status,
+            "description": action.description,
+            "operation": operation,
+            "expires_at": action.expires_at,
+            "expired": action_is_expired(action),
+        }
+
     def _approval_store(self) -> Any:
         with self._review_lock:
             if self._approvals is None:
@@ -1539,6 +1744,7 @@ class WorkerManager:
             self._worker_ids.pop(task_id, None)
             self._release(task_id)
             self._release_slot_if_done_locked(task_id)
+            self._settle_task_approvals(task_id)
             return {"task_id": task_id, "status": status.value,
                     "action": "recovered"}
 

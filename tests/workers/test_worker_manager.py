@@ -220,7 +220,7 @@ def test_only_the_fake_provider_is_registered():
     from ultron.workers import build_registry
 
     registry = build_registry()
-    assert registry.providers() == ["fake"]
+    assert registry.providers() == ["fake", "local"]
     with pytest.raises(UnknownProvider):
         registry.get("freebuff")
 

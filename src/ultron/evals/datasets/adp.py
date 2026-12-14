@@ -22,16 +22,22 @@ Conversion to EvalRecord:
 from __future__ import annotations
 
 import ast
+import logging
 import random
+from collections.abc import Mapping
 from typing import Iterable, List, MutableMapping, Optional
 
 from ultron.evals.core.dataset import DatasetProvider
 from ultron.evals.core.splits import apply_split
 from ultron.evals.core.types import EvalRecord
 
+logger = logging.getLogger(__name__)
+
 HF_DATASET_ID = "neulab/agent-data-collection"
-# Use 'std' split — the normalised, model-agnostic format present in every config.
-HF_SPLIT = "std"
+# The published 'std' split does not match the dataset's declared features for
+# every config. 'raw' keeps the original role/content conversations; fall back
+# to 'std' for configs that only expose the normalised content schema.
+HF_SPLITS = ("raw", "std")
 
 # All sub-configs available in the dataset. We concatenate them so the
 # corpus is as diverse as possible for the proposer's diagnose phase.
@@ -68,6 +74,45 @@ def _parse_content(raw: object) -> List[MutableMapping[str, object]]:
                 return parsed  # type: ignore[return-value]
         except (ValueError, SyntaxError):
             pass
+    return []
+
+
+def _turns_from_row(row: Mapping[str, object]) -> List[MutableMapping[str, object]]:
+    """Normalise the ``content``, ``conversations`` or ``messages`` schema.
+
+    The Hub collection changed schemas over time. Some configs ship the
+    normalised ``content`` list; others expose OpenAI-style conversations with
+    ``role``/``content`` or ShareGPT-style ``from``/``value`` turns. Ignoring
+    the latter made the provider quietly return an empty dataset.
+    """
+    turns = _parse_content(row.get("content"))
+    if turns:
+        return turns
+
+    for key in ("conversations", "messages"):
+        raw = row.get(key)
+        if not isinstance(raw, list):
+            continue
+        turns = []
+        for turn in raw:
+            if not isinstance(turn, Mapping):
+                continue
+            role = str(turn.get("role") or turn.get("from") or "").lower()
+            text = turn.get("content")
+            if text is None:
+                text = turn.get("value")
+            if text is None:
+                continue
+            source = "user" if role in ("user", "human") else (role or "assistant")
+            turns.append(
+                {
+                    "source": source,
+                    "class_": "message_action" if source != "user" else "",
+                    "content": str(text),
+                }
+            )
+        if turns:
+            return turns  # type: ignore[return-value]
     return []
 
 
@@ -147,15 +192,30 @@ class ADPDataset(DatasetProvider):
             if row_cap is not None and len(rows) >= row_cap:
                 break
             try:
-                ds_stream = load_dataset(
-                    HF_DATASET_ID, cfg, split=HF_SPLIT, streaming=True
-                )
-                for row in ds_stream:
-                    rows.append(dict(row))  # type: ignore[arg-type]
-                    if row_cap is not None and len(rows) >= row_cap:
-                        break
-            except Exception:
-                # Skip configs that fail to load (gated, missing, etc.)
+                loaded = False
+                for split_name in HF_SPLITS:
+                    try:
+                        ds_stream = load_dataset(
+                            HF_DATASET_ID, cfg, split=split_name, streaming=True
+                        )
+                    except Exception as exc:  # noqa: BLE001 - report and try next split
+                        logger.warning(
+                            "ADP config %s split %s failed to load: %s",
+                            cfg,
+                            split_name,
+                            exc,
+                        )
+                        continue
+                    for row in ds_stream:
+                        rows.append(dict(row))  # type: ignore[arg-type]
+                        if row_cap is not None and len(rows) >= row_cap:
+                            break
+                    loaded = True
+                    break
+                if not loaded:
+                    continue
+            except Exception as exc:  # noqa: BLE001 - a gated config must not stop others
+                logger.warning("ADP config %s failed: %s", cfg, exc)
                 continue
 
         effective_seed = 42 if seed is None else seed
@@ -175,7 +235,7 @@ class ADPDataset(DatasetProvider):
 
         records: List[EvalRecord] = []
         for i, r in enumerate(rows):
-            turns = _parse_content(r.get("content"))
+            turns = _turns_from_row(r)
             problem, reference = _extract_problem_reference(turns)
             if not problem:
                 continue

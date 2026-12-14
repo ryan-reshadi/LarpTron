@@ -34,7 +34,7 @@ from ultron.workers.base import (
 
 logger = logging.getLogger(__name__)
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 
 # Retention policy for append-only event history. Task rows, results and
 # leases are never deleted here; only the event log of a resolved task is
@@ -78,6 +78,23 @@ CREATE TABLE IF NOT EXISTS worker_events (
 )
 """
 
+_CREATE_MESSAGES = """
+CREATE TABLE IF NOT EXISTS worker_messages (
+    id           INTEGER PRIMARY KEY AUTOINCREMENT,
+    task_id      TEXT NOT NULL,
+    request_id   TEXT NOT NULL,
+    message_type TEXT NOT NULL,
+    worker_id    TEXT NOT NULL DEFAULT '',
+    status       TEXT NOT NULL DEFAULT 'pending',
+    payload      TEXT NOT NULL DEFAULT '{}',
+    response     TEXT,
+    summary      TEXT NOT NULL DEFAULT '',
+    created_at   REAL NOT NULL,
+    updated_at   REAL NOT NULL,
+    UNIQUE (task_id, request_id)
+)
+"""
+
 _CREATE_LEASES = """
 CREATE TABLE IF NOT EXISTS worker_leases (
     id           TEXT PRIMARY KEY,
@@ -97,6 +114,8 @@ _INDEXES = (
     "ON worker_events (task_id, id)",
     "CREATE INDEX IF NOT EXISTS idx_worker_leases_expiry "
     "ON worker_leases (expires_at)",
+    "CREATE INDEX IF NOT EXISTS idx_worker_messages_task "
+    "ON worker_messages (task_id, id)",
 )
 
 _ALLOWED_UPDATES = frozenset(
@@ -286,6 +305,7 @@ class WorkerStore:
             self._conn.execute(_CREATE_TASKS)
             self._conn.execute(_CREATE_EVENTS)
             self._conn.execute(_CREATE_LEASES)
+            self._conn.execute(_CREATE_MESSAGES)
             for statement in _INDEXES:
                 self._conn.execute(statement)
             version = int(self._conn.execute("PRAGMA user_version").fetchone()[0])
@@ -694,6 +714,132 @@ class WorkerStore:
             "data": _loads(row["data"], {}),
         }
 
+    # -- protocol messages ----------------------------------------------
+    def reserve_worker_message(
+        self,
+        task_id: str,
+        *,
+        request_id: str,
+        message_type: str,
+        worker_id: str = "",
+        payload: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any] | None:
+        """Claim one request id, or return the record that already owns it.
+
+        The insert happens before the message is handled, so two concurrent
+        deliveries of one request can never both execute its action. A
+        duplicate that is still in flight returns a ``pending`` record.
+        """
+        now = self._clock()
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM worker_messages WHERE task_id = ?"
+                " AND request_id = ?",
+                (task_id, request_id),
+            ).fetchone()
+            if row is not None:
+                return _message_row(row)
+            try:
+                self._conn.execute(
+                    "INSERT INTO worker_messages (task_id, request_id,"
+                    " message_type, worker_id, status, payload, created_at,"
+                    " updated_at) VALUES (?, ?, ?, ?, 'pending', ?, ?, ?)",
+                    (
+                        task_id,
+                        request_id,
+                        message_type,
+                        worker_id,
+                        _json(dict(payload or {}), {}),
+                        now,
+                        now,
+                    ),
+                )
+                self._conn.commit()
+                return None
+            except sqlite3.IntegrityError:
+                self._conn.rollback()
+                row = self._conn.execute(
+                    "SELECT * FROM worker_messages WHERE task_id = ?"
+                    " AND request_id = ?",
+                    (task_id, request_id),
+                ).fetchone()
+                if row is None:
+                    raise
+                return _message_row(row)
+
+    def complete_worker_message(
+        self,
+        task_id: str,
+        request_id: str,
+        *,
+        status: str,
+        response: Mapping[str, Any] | None = None,
+        summary: str = "",
+    ) -> None:
+        with self._lock:
+            self._conn.execute(
+                "UPDATE worker_messages SET status = ?, response = ?,"
+                " summary = ?, updated_at = ? WHERE task_id = ? AND request_id = ?",
+                (
+                    status,
+                    None if response is None else _json(dict(response), {}),
+                    summary[:500],
+                    self._clock(),
+                    task_id,
+                    request_id,
+                ),
+            )
+            self._conn.commit()
+
+    def get_worker_message(
+        self, task_id: str, request_id: str
+    ) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM worker_messages WHERE task_id = ?"
+                " AND request_id = ?",
+                (task_id, request_id),
+            ).fetchone()
+        return _message_row(row) if row is not None else None
+
+    def list_worker_messages(
+        self, task_id: str, *, limit: int = 200
+    ) -> list[dict[str, Any]]:
+        limit = max(1, min(int(limit), 1000))
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM worker_messages WHERE task_id = ?"
+                " ORDER BY id ASC LIMIT ?",
+                (task_id, limit),
+            ).fetchall()
+        return [_message_row(row) for row in rows]
+
+    def count_worker_messages(
+        self, task_id: str, *, message_types: list[str] | None = None
+    ) -> int:
+        with self._lock:
+            if message_types:
+                placeholders = ", ".join("?" for _ in message_types)
+                row = self._conn.execute(
+                    f"SELECT COUNT(*) FROM worker_messages WHERE task_id = ?"
+                    f" AND message_type IN ({placeholders})",
+                    (task_id, *message_types),
+                ).fetchone()
+            else:
+                row = self._conn.execute(
+                    "SELECT COUNT(*) FROM worker_messages WHERE task_id = ?",
+                    (task_id,),
+                ).fetchone()
+        return int(row[0] if row else 0)
+
+    def has_response_id(self, task_id: str, response_id: str) -> bool:
+        """True when OpenUltron sent this ``resp-...`` id for the task."""
+        prefix = "resp-"
+        if not response_id.startswith(prefix):
+            return False
+        request_id = response_id[len(prefix):]
+        return self.get_worker_message(task_id, request_id) is not None
+
     # -- leases ---------------------------------------------------------
     def get_lease(self, task_id: str) -> LeaseRecord | None:
         with self._lock:
@@ -800,6 +946,22 @@ class WorkerStore:
                 (now,),
             ).fetchall()
         return [_lease(row) for row in rows]
+
+
+def _message_row(row: sqlite3.Row) -> dict[str, Any]:
+    return {
+        "id": row["id"],
+        "task_id": row["task_id"],
+        "request_id": row["request_id"],
+        "message_type": row["message_type"],
+        "worker_id": row["worker_id"],
+        "status": row["status"],
+        "payload": _loads(row["payload"], {}),
+        "response": _loads(row["response"], None),
+        "summary": row["summary"],
+        "created_at": row["created_at"],
+        "updated_at": row["updated_at"],
+    }
 
 
 def _lease(row: sqlite3.Row) -> LeaseRecord:

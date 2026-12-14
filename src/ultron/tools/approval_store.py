@@ -34,6 +34,7 @@ STATUS_PENDING = "pending"
 STATUS_APPROVED = "approved"
 STATUS_DENIED = "denied"
 STATUS_EXPIRED = "expired"
+STATUS_EXECUTING = "executing"
 STATUS_EXECUTED = "executed"
 
 # Tiers govern default ask behavior
@@ -484,6 +485,69 @@ class ApprovalStore:
                 )
             self._conn.commit()
 
+    def approve_action(self, action_id: str) -> str:
+        """Move a pending action to approved. Returns the resulting status.
+
+        An action that is already approved stays approved (idempotent). An
+        action that is executing, executed, denied or expired is never reset
+        to approved, because that would allow a second execution.
+        """
+        with self._lock:
+            self._conn.execute(
+                "UPDATE pending_actions SET status = ?, decision_at = ?"
+                " WHERE id = ? AND status = ?",
+                (
+                    STATUS_APPROVED,
+                    datetime.now(timezone.utc).isoformat(),
+                    action_id,
+                    STATUS_PENDING,
+                ),
+            )
+            self._conn.commit()
+            row = self._conn.execute(
+                "SELECT status FROM pending_actions WHERE id = ?", (action_id,)
+            ).fetchone()
+        return str(row[0]) if row else ""
+
+    def deny_action(self, action_id: str) -> str:
+        """Deny a pending or approved action. Returns the resulting status.
+
+        An executing action cannot be denied: its external effect may already
+        be in progress, and a status rewrite would hide that.
+        """
+        with self._lock:
+            self._conn.execute(
+                "UPDATE pending_actions SET status = ?, decision_at = ?"
+                " WHERE id = ? AND status IN (?, ?)",
+                (
+                    STATUS_DENIED,
+                    datetime.now(timezone.utc).isoformat(),
+                    action_id,
+                    STATUS_PENDING,
+                    STATUS_APPROVED,
+                ),
+            )
+            self._conn.commit()
+            row = self._conn.execute(
+                "SELECT status FROM pending_actions WHERE id = ?", (action_id,)
+            ).fetchone()
+        return str(row[0]) if row else ""
+
+    def claim_action(self, action_id: str) -> bool:
+        """Atomically move one approved action to ``executing``.
+
+        Exactly one caller can win this transition, even across threads or
+        processes sharing the database. A second consumer must not run the
+        same approved action again.
+        """
+        with self._lock:
+            cursor = self._conn.execute(
+                "UPDATE pending_actions SET status = ? WHERE id = ? AND status = ?",
+                (STATUS_EXECUTING, action_id, STATUS_APPROVED),
+            )
+            self._conn.commit()
+            return cursor.rowcount == 1
+
     def expire_stale(self) -> int:
         """Mark past-TTL pending actions as expired. Returns count."""
         now = datetime.now(timezone.utc).isoformat()
@@ -601,6 +665,7 @@ __all__ = [
     "STATUS_PENDING",
     "STATUS_APPROVED",
     "STATUS_DENIED",
+    "STATUS_EXECUTING",
     "STATUS_EXPIRED",
     "STATUS_EXECUTED",
     "TIER_TRIVIAL",

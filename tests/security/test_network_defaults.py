@@ -93,6 +93,18 @@ class TestNonLoopbackAuthEnforcement:
         except SystemExit:
             pass
 
+    def test_non_loopback_error_names_real_command(self, caplog) -> None:
+        import logging
+
+        starlette = pytest.importorskip("starlette")  # noqa: F841
+        from ultron.server.auth_middleware import check_bind_safety
+
+        with caplog.at_level(logging.ERROR):
+            with pytest.raises(SystemExit):
+                check_bind_safety("0.0.0.0", api_key="")
+        assert "ultron auth create-key" in caplog.text
+        assert "generate-key" not in caplog.text
+
     def test_non_loopback_with_key_ok(self) -> None:
         starlette = pytest.importorskip("starlette")  # noqa: F841
         from ultron.server.auth_middleware import check_bind_safety

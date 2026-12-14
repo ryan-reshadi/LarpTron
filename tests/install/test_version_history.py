@@ -137,7 +137,9 @@ def test_installer_clones_shallow_local_source_without_lazy_fetch_recursion(
     installer,
     source_kind: str,
 ) -> None:
-    source_repo = tmp_path / "shallow [local] source"
+    # Brackets in a file:// URL are percent-encoded by pathlib, and Git for
+    # Windows does not reopen those escaped local paths reliably.
+    source_repo = tmp_path / "shallow local source"
     _git(tmp_path, "clone", "--depth", "1", tagged_repo.as_uri(), str(source_repo))
     assert _git(source_repo, "rev-parse", "--is-shallow-repository") == "true"
     source = {

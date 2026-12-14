@@ -118,7 +118,7 @@ def check_bind_safety(host: str, *, api_key: str) -> None:
     if not is_loop and not api_key:
         logger.error(
             "Binding to %s requires OPENJARVIS_API_KEY to be set. "
-            "Run: ultron auth generate-key",
+            "Run: ultron auth create-key",
             host,
         )
         sys.exit(1)

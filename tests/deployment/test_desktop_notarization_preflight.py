@@ -29,7 +29,9 @@ ROOT = Path(__file__).resolve().parents[2]
 def test_preflight_handles_notarytool_exit_status(
     tmp_path: Path, response: str, exit_code: int, diagnostic: str
 ) -> None:
-    workflow = yaml.safe_load((ROOT / ".github/workflows/desktop.yml").read_text())
+    workflow = yaml.safe_load(
+        (ROOT / ".github/workflows/desktop.yml").read_text(encoding="utf-8")
+    )
     script = next(
         step["run"]
         for step in workflow["jobs"]["build-and-release"]["steps"]
@@ -56,6 +58,7 @@ def test_preflight_handles_notarytool_exit_status(
         },
         capture_output=True,
         text=True,
+        encoding="utf-8",
         check=False,
     )
 

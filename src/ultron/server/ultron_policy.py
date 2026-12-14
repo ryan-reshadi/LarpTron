@@ -76,8 +76,9 @@ GROUP_TOOLS: dict[str, set[str]] = {
     },
     # Delegation to external coding workers. Deliberately absent from every
     # privacy level: only an explicit ULTRON_TOOLS_ALLOWED=workers turns it on.
-    # A model cannot flip this setting for itself, and the fake worker is the
-    # only provider registered in this stage.
+    # A model cannot flip this setting for itself. The registered providers are
+    # the fake worker and the plan-driven local protocol worker; no reasoning
+    # provider is enabled.
     "workers": {
         "delegate_coding_task",
         "get_agent_status",

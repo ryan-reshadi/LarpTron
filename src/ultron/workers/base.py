@@ -382,6 +382,18 @@ class TaskWorker(ABC):
         """
         return None
 
+    def bind_protocol(self, task_id: str, channel: Any) -> None:
+        """Receive the live protocol channel for a task before ``submit``.
+
+        The manager calls this on the execution thread. An adapter that needs
+        information or external actions sends structured requests through the
+        channel. Providers that do not use the protocol may ignore it. The
+        channel is valid until ``unbind_protocol`` is called.
+        """
+
+    def unbind_protocol(self, task_id: str) -> None:
+        """Drop the task's protocol channel after ``submit`` returns."""
+
     def execution_identity(self, worker_task_id: str) -> Mapping[str, Any] | None:
         """The local execution that runs a worker-side task, if any.
 

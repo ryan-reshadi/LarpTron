@@ -125,12 +125,18 @@ class WhatsAppBaileysChannel(BaseChannel):
         node_modules = runtime / "node_modules"
         if not node_modules.exists():
             logger.info("Running npm install in %s", runtime)
-            subprocess.run(
-                ["npm", "install", "--production"],
-                cwd=str(runtime),
-                check=True,
-                capture_output=True,
-            )
+            try:
+                subprocess.run(
+                    ["npm", "install", "--production"],
+                    cwd=str(runtime),
+                    check=True,
+                    capture_output=True,
+                )
+            except FileNotFoundError as exc:
+                raise RuntimeError(
+                    "npm is required to install the WhatsApp Baileys bridge.  "
+                    "Install Node.js 22+ with npm and try again."
+                ) from exc
 
         bridge_js = runtime / "dist" / "bridge.js"
         if not bridge_js.exists():

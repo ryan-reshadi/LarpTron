@@ -470,8 +470,11 @@ def create_app(
             from ultron.workers import reset_worker_manager
 
             reset_worker_manager()
+            from ultron.broker import reset_broker
+
+            reset_broker()
         except Exception:
-            logger.debug("worker manager shutdown failed", exc_info=True)
+            logger.debug("worker manager or broker shutdown failed", exc_info=True)
 
     # Stop the background memory service cleanly when the server shuts down.
     if memory_service is not None:
@@ -494,11 +497,13 @@ def create_app(
     app.include_router(research_router)
     app.include_router(analytics_router)
     from ultron.server import app_tracker, assistant_tools
+    from ultron.server.broker_routes import router as broker_router
     from ultron.server.ultron_brain import ultron_router
     from ultron.server.worker_routes import router as worker_router
 
     app.include_router(ultron_router)
     app.include_router(worker_router)
+    app.include_router(broker_router)
     app_tracker.start()  # Windows app-usage sampler (app names only, local DB)
     assistant_tools.start()  # reminders + daily morning brief
     include_all_routes(app)

@@ -131,6 +131,43 @@ def _port_open(port: int) -> bool:
 _CHILDREN: list[subprocess.Popen] = []
 
 
+class DesktopStartupError(RuntimeError):
+    """A required desktop service is missing or cannot be started."""
+
+
+def _omniroute_launcher() -> Path:
+    return Path(os.environ.get("APPDATA", "")) / "npm" / "omniroute.cmd"
+
+
+def _require_omniroute() -> None:
+    """Stop with a clear message when OmniRoute is absent and not running."""
+    if _port_open(20128):
+        return
+    launcher = _omniroute_launcher()
+    if launcher.is_file():
+        return
+    raise DesktopStartupError(
+        "OmniRoute is not installed.\n\n"
+        "Ultron needs OmniRoute for its local model gateway.\n\n"
+        f"Expected this file:\n  {launcher}\n\n"
+        "Install OmniRoute, or start it on port 20128, then open Ultron again."
+    )
+
+
+def _show_startup_error(message: str) -> None:
+    """Show a dialog because pythonw has no console for a traceback."""
+    if sys.platform == "win32":
+        try:
+            ctypes.windll.user32.MessageBoxW(
+                None, message, "Ultron cannot start", 0x10
+            )
+            return
+        except Exception:  # noqa: BLE001 - a failed dialog must still log
+            log.exception("Could not show the startup error dialog")
+    if sys.stderr is not None:  # pythonw sets stderr to None
+        print(message, file=sys.stderr)
+
+
 def _is_ultron(port: int) -> bool:
     try:
         return (
@@ -168,9 +205,10 @@ def _api_port() -> int:
 def ensure_services() -> None:
     """Start OmniRoute and the Ultron server (hidden) unless already running."""
     global API, HUD, HUD_PORT
+    _require_omniroute()
     out = open(HOME_DIR / "desktop-services.log", "ab")  # noqa: SIM115 -- lives as long as the children
     if not _port_open(20128):
-        omni = Path(os.environ.get("APPDATA", "")) / "npm" / "omniroute.cmd"
+        omni = _omniroute_launcher()
         log.info("Starting OmniRoute")
         _CHILDREN.append(
             subprocess.Popen(
@@ -950,6 +988,7 @@ class UltronApp:
         "speaking": (255, 30, 20),
         "paused": (110, 110, 110),
         "error": (180, 0, 200),
+        "startup_failed": (110, 110, 110),
         "starting": (110, 110, 110),
     }
     TIPS = {
@@ -960,6 +999,7 @@ class UltronApp:
         "speaking": "Ultron: speaking",
         "paused": "Ultron: microphone off",
         "error": "Ultron: microphone problem (see desktop.log)",
+        "startup_failed": "Ultron: services failed (see desktop.log)",
         "starting": "Ultron: starting up",
     }
 
@@ -1078,7 +1118,21 @@ class UltronApp:
 
     def _boot(self) -> None:
         self.set_state("starting")
-        ensure_services()
+        try:
+            ensure_services()
+        except DesktopStartupError as exc:
+            log.error("%s", exc)
+            self.set_state("startup_failed")
+            _show_startup_error(str(exc))
+            return
+        except Exception:
+            log.exception("Ultron services failed to start")
+            self.set_state("startup_failed")
+            _show_startup_error(
+                "Ultron could not start its services.\n\n"
+                f"See {HOME_DIR / 'desktop.log'} for details."
+            )
+            return
         threading.Thread(target=self._events, daemon=True, name="ultron-events").start()
         threading.Thread(target=self.ears.run, daemon=True, name="ultron-ears").start()
         self.mouth.say("Ultron online.")
@@ -1117,6 +1171,12 @@ def main() -> None:
     except Exception:
         pass
     load_env()
+    try:
+        _require_omniroute()
+    except DesktopStartupError as exc:
+        log.error("%s", exc)
+        _show_startup_error(str(exc))
+        raise SystemExit(1) from None
     if "--open" in sys.argv:
         open_hud()
     try:

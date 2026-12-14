@@ -4,6 +4,7 @@ from __future__ import annotations
 
 # Import the real module via importlib to patch its attributes.
 import importlib
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -272,8 +273,11 @@ class TestModelConvert:
             "q4_k_m",
         ]
         assert (output_dir / "some--repo.q4_k_m.gguf").read_bytes() == b"quantized"
-        assert "ultron host" in result.output
-        assert "--backend llamacpp" in result.output
+        # Rich wraps long Windows paths inside the panel; remove the vertical
+        # borders and collapse whitespace so the exact hint stays adjacent.
+        flat = re.sub(r"\s+", " ", result.output.replace("│", " "))
+        assert "ultron host" in flat
+        assert "--backend llamacpp" in flat
 
     def test_convert_gguf_missing_tool(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
