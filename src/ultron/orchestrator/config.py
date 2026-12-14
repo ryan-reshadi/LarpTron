@@ -156,7 +156,8 @@ class OrchestratorConfig:
             max_prompt_chars=_int(env, "ULTRON_MAX_PROMPT_CHARS", 24000, 1000, 400000),
             recent_messages=_int(env, "ULTRON_RECENT_MESSAGES", 8, 1, 200),
             lane_poll_seconds=_float(env, "ULTRON_LANE_POLL", 0.25, 0.01, 60.0),
-            project_checks=projects_checks_from_env(env),
+            project_checks=projects_checks_from_env(env)
+            or load_checks_file(str(home / "orchestrator-checks.json")),
         )
         overrides = env.get("ULTRON_LANE_CONCURRENCY")
         if overrides:
@@ -223,6 +224,8 @@ class OrchestratorConfig:
             "max_conflict_revisions": self.max_conflict_revisions,
             "lane_concurrency": dict(self.lane_concurrency),
             "project_checks": list(self.project_checks),
+            "models_path": self.models_path,
+            "checks_path": self.checks_path,
         }
 
 

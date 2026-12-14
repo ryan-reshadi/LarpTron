@@ -469,6 +469,63 @@ class TestProvidersAndCost:
         store.close()
 
 
+class TestModelRotation:
+    def test_a_failed_model_rotates_to_the_next_eligible_one(
+        self, store: OrchestratorStore, tmp_path: Path
+    ) -> None:
+        from ultron.orchestrator.runtime import RuntimeResult
+        from ultron.orchestrator.sessions import SessionRunner
+
+        config = OrchestratorConfig(
+            db_path=str(tmp_path / "rot.db"),
+            workspace_root=str(tmp_path / "ws"),
+            project_root=str(tmp_path),
+            runtime="fake",
+        )
+        policy = ZeroSpendPolicy(config, store)
+        first = ModelEntry(
+            provider="opencode", model="broken", cost_class=COST_FREE, tools=True
+        )
+        second = ModelEntry(
+            provider="opencode", model="healthy", cost_class=COST_FREE, tools=True
+        )
+        registry = ModelRegistry([first, second], store=store)
+        seen: list[str] = []
+
+        class Flaky:
+            name = "fake"
+
+            def __init__(self, model: str) -> None:
+                self.model = model
+
+            def available(self) -> bool:
+                return True
+
+            def start_session(self, request) -> str:
+                return f"ext-{self.model}"
+
+            def run(self, request, token=None, on_event=None) -> RuntimeResult:
+                seen.append(self.model)
+                if self.model == "broken":
+                    return RuntimeResult(ok=False, error="rate limited")
+                return RuntimeResult(ok=True, text="fine")
+
+            def cancel(self, external_id: str) -> bool:
+                return True
+
+        runner = SessionRunner(
+            store,
+            registry,
+            policy,
+            runtime_factory=lambda role, entry, workspace: Flaky(entry.model),
+        )
+        result = runner.run("supervisor", prompt="hello")
+        assert result.text == "fine"
+        assert seen == ["broken", "healthy"]
+        events = [item["event_type"] for item in store.list_audit(limit=50)]
+        assert "model_rotated" in events
+
+
 class TestWorkspaces:
     def test_a_project_inside_the_root_is_accepted(self, tmp_path: Path) -> None:
         project = Project(tmp_path / "root" / "app")

@@ -17,6 +17,7 @@ from ultron.orchestrator.providers import (
     ModelRegistry,
     ProviderUnavailable,
     ZeroSpendPolicy,
+    capability_requirements,
     select_model,
 )
 from ultron.orchestrator.runtime import (
@@ -102,8 +103,66 @@ class SessionRunner:
         purpose: str = "",
         metadata: Mapping[str, Any] | None = None,
         timeout: float | None = None,
+        max_models: int = 2,
     ) -> RoleRun:
-        entry = model or select_model(self.registry, self.policy, role)
+        """Run one role, rotating to the next eligible free model on failure."""
+        if model is not None:
+            candidates = [model]
+        else:
+            needs = capability_requirements(role)
+            candidates = self.registry.eligible(policy=self.policy, **needs)[
+                : max(1, max_models)
+            ]
+            if not candidates:
+                # Same error path as before: explains why nothing is eligible.
+                select_model(self.registry, self.policy, role)
+        last_error = ""
+        for index, entry in enumerate(candidates):
+            try:
+                return self._attempt(
+                    role,
+                    entry,
+                    prompt=prompt,
+                    system=system,
+                    mission_id=mission_id,
+                    conversation_id=conversation_id,
+                    workspace=workspace,
+                    token=token,
+                    purpose=purpose,
+                    metadata=metadata,
+                    timeout=timeout,
+                )
+            except ProviderUnavailable as exc:
+                if token is not None and token.cancelled:
+                    raise
+                last_error = str(exc)
+                if index + 1 >= len(candidates):
+                    raise
+                self.store.append_audit(
+                    "model_rotated",
+                    actor="openultron",
+                    subject_type="model",
+                    subject_id=entry.label,
+                    message=last_error[:300],
+                    data={"from": entry.label, "attempt": index + 1},
+                )
+        raise ProviderUnavailable(last_error or "no eligible model is registered")
+
+    def _attempt(
+        self,
+        role: str,
+        entry: ModelEntry,
+        *,
+        prompt: str,
+        system: str = "",
+        mission_id: str = "",
+        conversation_id: str = "",
+        workspace: str = "",
+        token: CancellationToken | None = None,
+        purpose: str = "",
+        metadata: Mapping[str, Any] | None = None,
+        timeout: float | None = None,
+    ) -> RoleRun:
         self.policy.authorize(entry, purpose=purpose or f"{role}.reasoning")
         runtime = self.runtime_for(role, entry, workspace)
         session = self.store.create_session(

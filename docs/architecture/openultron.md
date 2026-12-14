@@ -106,6 +106,12 @@ not proposed by a model.
 * With no eligible model the mission is `blocked_provider_unavailable`. The
   scope is not expanded and the run does not silently continue.
 
+**Rotation.** A role session takes the first eligible free model that meets its
+capability needs (tools for the implementer, 8k context for implementer and
+reviewer). If that model fails at runtime, the session runner rotates to the
+next eligible free model once, audits `model_rotated`, and puts the failed model
+into a backoff window. Rotation never crosses into a paid or local model.
+
 The decision for every model is visible in `GET /api/missions/providers` and
 `ultron mission status`.
 
@@ -151,7 +157,7 @@ Environment variables (see `configs/ultron/examples/orchestrator.env.example`):
 | `ULTRON_OPENCODE_URL` | `http://127.0.0.1:4096` | OpenCode server address |
 | `ULTRON_OPENCODE_START_SERVER` | `0` | Start `opencode serve` inside each workspace |
 | `ULTRON_PROJECT_ROOT` | cwd | Projects must live under this directory |
-| `ULTRON_PROJECT_CHECKS` | empty | Semicolon-separated check commands |
+| `ULTRON_PROJECT_CHECKS` | empty | Semicolon-separated check commands (fallback: `~/.openjarvis/orchestrator-checks.json`) |
 | `ULTRON_ALLOW_UNVERIFIED_CHECKS` | `0` | Allow integration with no checks (not recommended) |
 | `ULTRON_REQUIRE_REVIEW` | `1` | Require a reviewer verdict for acceptance |
 | `ULTRON_CIM_PRE_REVIEW` | `0` | Also gate CIM integration on a review |

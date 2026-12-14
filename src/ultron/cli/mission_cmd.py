@@ -70,9 +70,10 @@ def status(as_json: bool) -> None:
             models.add_row(entry["provider"], entry["model"], entry["cost_class"])
         console.print(models)
     else:
+        models_path = data["config"].get("models_path", "orchestrator-models.json")
         console.print(
             "[yellow]No models are registered.[/yellow] Add a free hosted model to "
-            "~/.openjarvis/orchestrator-models.json."
+            f"{models_path}."
         )
     if data["missions_by_state"]:
         console.print(
