@@ -16,10 +16,16 @@ committed and unchanged.
   end to end through isolated worktrees, CIM, review and acceptance.
 - Change Integration Manager: **implemented** as the standalone package
   `src/change_integration_manager/` (no `ultron` import).
-- Live model reasoning: **not verified on this PC.** No OpenCode server and no
-  free hosted model are registered here. Without them a mission becomes
-  `blocked_provider_unavailable` by design — it does not fall back to a local
-  model or to a paid provider.
+- OpenCode adapter over real HTTP: **proven against a scripted stub server**
+  (`tests/orchestrator/stub_opencode.py`) that speaks `/global/health`,
+  `POST /session`, `POST /session/{id}/message` and `POST /session/{id}/abort`.
+  A real mission runs through the real adapter, scheduler, worktree, CIM, checks,
+  review and acceptance, including a forced conflict with a revised patch.
+- Live hosted model: **still not exercised on this PC.** No real `opencode
+  serve` and no free hosted model are registered here; the stub replaces the
+  model only. Without an eligible model a mission becomes
+  `blocked_provider_unavailable` by design and does not fall back to local or
+  paid inference.
 - Earlier milestones (worker protocol, broker, approvals, live protocol channel)
   are unchanged; see `docs/OPENULTRON_DECISIONS.md` and git history.
 
@@ -35,6 +41,10 @@ committed and unchanged.
 | Mission pipeline: implement → integrate → review → accept, tasks closed, audit trail, canonical project updated | `TestMissionPipeline::test_a_mission_runs_end_to_end` |
 | Approval gate for high-risk missions; reject and cancel leave the project untouched | `TestMissionPipeline` |
 | Review revision: integrated change reverted, fresh revision from the latest head, second review passes, mission accepted | `test_a_review_revision_reverts_and_retries` |
+| Real HTTP adapter path: stub OpenCode server drives a mission to `accepted`, canonical file present, tree clean, evidence and audit stored | `test_orchestrator_live_stub.py::TestHappyPath` |
+| Real adapter through the natural-language `say` path (supervisor proposal → mission → accepted) | `test_a_message_drives_the_same_pipeline` |
+| Forced mid-mission conflict over real HTTP: CIM conflict report → scheduler revision job → different patch on the new head → `accepted`; the identical patch is refused | `test_a_conflict_is_revised_until_it_integrates` |
+| Adapter contract: per-role session, model ids sent, server error and missing reply reported, never invented | `TestAdapterContract` |
 | No configured checks means the mission fails closed rather than claiming verification | `test_projects_without_checks_are_not_called_verified` |
 | Concurrency: two missions in two workspaces, peak implementation parallelism observed ≥ 2 | `TestConcurrency` |
 | Provider outage: message stays pending-ish, job requeued with backoff, no session created; mission blocked, not failed | `TestProviderOutage` |
@@ -46,7 +56,7 @@ committed and unchanged.
 | CIM: validation, duplicate patch refusal, three-way apply, conflict dispatch, revision, checks, review verdicts, recovery, status | `tests/cim` (63 tests) |
 | CIM is standalone | `tests/cim` imports no `ultron`; `pyproject.toml` lists both packages |
 
-Last full run of the new suites: **186 passed** (`tests/orchestrator` 123 +
+Last full run of the new suites: **192 passed** (`tests/orchestrator` 129 +
 `tests/cim` 63), `ruff check` clean on the new packages.
 
 ## End-to-end state (deterministic runtime)
@@ -61,9 +71,17 @@ A mission created from a message runs:
 5. mission `accepted`, canonical project contains the file, tree clean, audit
    complete.
 
-This path is covered by tests with a real Git repository and a scripted runtime.
-With the real OpenCode runtime the same code path runs, but it has **not** been
-executed against a live server on this machine.
+Two layers cover this path:
+
+- the deterministic suite, with an in-process scripted runtime;
+- the adapter suite (`test_orchestrator_live_stub.py`), where a local stub
+  server answers the documented OpenCode HTTP routes and the real
+  `OpenCodeRuntime` talks to it over TCP. Real missions reach `accepted`, and a
+  forced conflict is revised and accepted on the second attempt.
+
+A real `opencode serve` with a hosted free model has **not** been executed on
+this machine. The adapter is no longer only tested against in-process fakes;
+the remaining unverified part is the vendor server and its model.
 
 ## Invariants to keep
 
@@ -78,7 +96,8 @@ executed against a live server on this machine.
 
 ## Not done / limits
 
-- Live OpenCode reasoning is unverified here (no server, no free model entry).
+- A real `opencode serve` and a hosted free model are unverified here. The
+  adapter itself is exercised over HTTP against the stub in the test suite.
 - The speech surface accepts transcripts; microphone capture and TTS are not
   part of this milestone.
 - No desktop panel; the HTTP API and `ultron mission` CLI are the interfaces.

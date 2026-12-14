@@ -1210,12 +1210,9 @@ class MissionScheduler:
         history.append(info.to_dict())
         self.store.update_mission_fields(
             mission.mission_id,
-            {
-                "workspace_id": info.path,
-                "base_revision": head,
-                "metadata": {**mission.metadata, "workspaces": history},
-            },
+            {"workspace_id": info.path, "base_revision": head},
         )
+        self._merge_metadata(mission.mission_id, {"workspaces": history})
         mission = self.store.require_mission(mission.mission_id)
         try:
             mission = self.store.transition_mission(

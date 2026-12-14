@@ -257,7 +257,7 @@ package can be reasoned about, tested and removed without touching either.
 contract); a second repository (loses shared packaging and tests); a service
 process per role (operational cost with no benefit on one machine).
 
-**Evidence:** `tests/orchestrator/` (122 tests) runs the whole pipeline with a
+**Evidence:** `tests/orchestrator/` (129 tests) runs the whole pipeline with a
 real Git project and a deterministic runtime; `tests/workers/` is untouched and
 still passes.
 
@@ -387,3 +387,36 @@ supervisor request is made; `TestRouter` asserts ordinary sentences are not
 commands.
 
 **Revisit when:** a command needs arguments that only a model can infer.
+
+---
+
+## D-014 The runtime adapter is proven against a scripted HTTP server
+
+**Date:** 2026-12-14
+**Status:** accepted
+
+**Context:** An in-process fake runtime exercises the scheduler but says
+nothing about the adapter's HTTP contract, session creation, model ids or error
+reporting. The mission forbids claiming the reasoning path works because the
+code exists.
+
+**Chosen approach:** `tests/orchestrator/stub_opencode.py` is a threaded
+`http.server` that answers the documented OpenCode routes. Tests give it one
+scripted responder per role, then run real missions through the production
+`OpenCodeRuntime`, scheduler, worktrees and CIM. The implementer responder edits
+the real worktree, so the diff, checks, fast-forward and review are real.
+
+**Why:** The only substituted part is the model's words. Everything between a
+user message and an accepted mission is production code, reached over TCP.
+
+**Rejected alternatives:** `httpx.MockTransport` (skips the server, headers and
+session lifecycle); a monkeypatched runtime (proves nothing about the adapter);
+waiting for vendor credentials (blocks verification the mission explicitly
+requires).
+
+**Evidence:** `tests/orchestrator/test_orchestrator_live_stub.py`: happy path to
+`accepted` with a clean tree, the `say` path, a forced conflict revised into
+acceptance with the identical patch refused, an HTTP 500 and a missing reply.
+
+**Revisit when:** a real OpenCode server is available; keep the stub tests and
+add one live contract run.

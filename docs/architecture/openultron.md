@@ -208,13 +208,23 @@ ultron mission new-conversation --title work --project <path>
 ultron mission say <conversation-id> "add a greeting file"
 ```
 
+## How the adapter is verified
+
+`tests/orchestrator/stub_opencode.py` is a local HTTP server that speaks the
+documented routes (`/global/health`, `POST /session`,
+`POST /session/{id}/message`, `POST /session/{id}/abort`). The tests script it
+per role and run the **real** `OpenCodeRuntime` against it over TCP. That path
+covers a mission reaching `accepted` with the file on the canonical branch, the
+`say` conversation path, a forced conflict that is revised and accepted on the
+second attempt, the refusal of an identical patch, and the error cases (HTTP
+500, missing reply).
+
 ## Limits, stated plainly
 
-* The OpenCode adapter is implemented against the documented HTTP API
-  (`/global/health`, `POST /session`, `POST /session/:id/message`,
-  `POST /session/:id/abort`) and supports a per-workspace `opencode serve`.
-  Without an OpenCode server and a free hosted model, reasoning is **blocked**,
-  by design.
+* A real `opencode serve` with a hosted free model has **not** been run on this
+  machine. The adapter and the whole mission path around it are proven against
+  the stub; the vendor server and its model remain the unverified part. Without
+  an eligible model, reasoning is **blocked**, by design.
 * Provider, editor and voice integrations are out of scope for a mission run;
   the API and CLI are the surface.
 * The `fake` runtime exists for tests only and is never selected implicitly.
