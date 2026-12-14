@@ -104,21 +104,21 @@ Drop `--group desktop-native` if you do not have Rust installed; everything stil
 ## 2. Local LLM (Ollama)
 
 1. Install Ollama from [ollama.com/download](https://ollama.com/download) and start it.
-2. Pull the default fallback model (≈2 GB, runs on 4 GB VRAM or CPU):
+2. Pull the default local model (≈4.7 GB):
 
    ```bash
-   ollama pull qwen3.5:2b
+   ollama pull qwen2.5-coder:7b
    ```
 
 3. Check it answers:
 
    ```bash
-   ollama run qwen3.5:2b "Say hi in five words"
+   ollama run qwen2.5-coder:7b "Say hi in five words"
    ```
 
-Want a different local model? Pull it and set `OMNIROUTE_LOCAL_FALLBACK=<model>` (step 5). The same model is used for "what's on my screen" unless you set `ULTRON_VISION_MODEL`.
+Want a different local model? Pull it and set `ULTRON_LOCAL_MODEL=<model>` (or `OMNIROUTE_LOCAL_FALLBACK` in the keys file in step 5). The same model is used for "what's on my screen" unless you set `ULTRON_VISION_MODEL`.
 
-**Fully offline?** Skip steps 3–4. Ultron answers from Ollama whenever OmniRoute is unreachable. Expect slower replies (≈2–3 s to first word on a mid-range GPU vs. under 1 s on the cloud).
+**Fully offline?** Skip steps 3–4. That is the default: LarpTron answers from Ollama and contacts no cloud host. Expect slower replies than a cloud model (≈2–3 s to first word on a mid-range GPU).
 
 ---
 
