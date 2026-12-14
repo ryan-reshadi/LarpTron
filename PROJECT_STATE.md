@@ -59,7 +59,7 @@ committed and unchanged.
 Last full run of the new suites: **193 passed** (`tests/orchestrator` 130 +
 `tests/cim` 63), `ruff check` clean on the new packages.
 
-## End-to-end state (deterministic runtime)
+## End-to-end state (scripted runtime, and scripted HTTP server)
 
 A mission created from a message runs:
 
