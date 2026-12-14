@@ -39,13 +39,34 @@ Thumbs.db
 # Secrets
 .env
 .env.*
+# Any file whose name ends in .env. The two rules above miss the name this
+# project's own docs use for provider keys: `cloud-keys.env`.
+*.env
+# TLS, SSH and key-store material. Nothing tracked ends in these today, so
+# this only stops a generated certificate or key from being added by mistake.
+*.pem
+*.key
+*.crt
+*.p12
+*.pfx
+*.jks
+*.kdbx
 # ...but keep checked-in example/templates (never contain real secrets)
 !.env.example
 !**/.env.example
 
 # Project
 *.sqlite
+*.sqlite3
 *.db
+# SQLite write-ahead and shared-memory files hold the newest rows first, and
+# they are separate names, so the rules above do not cover them.
+*.db-wal
+*.db-shm
+*.db-journal
+*.sqlite-wal
+*.sqlite-shm
+*.sqlite-journal
 *.jsonl
 *.npz
 *.log
@@ -131,3 +152,26 @@ learning.db
 minion_logs/
 *.oj-debug.json
 oj-debug.*.json
+
+# ---------------------------------------------------------------------------
+# Local notes and caches that describe this machine
+# ---------------------------------------------------------------------------
+# Setup, audit and implementation notes written for one specific PC. They
+# record the absolute path of this checkout (C:\Users\<name>\...), the free
+# disk space, the installed model and the local test results. They are not
+# needed to run, build or test the project.
+/OPENULTRON_*.md
+
+# Assistant session files: the task briefs and audit prompts used to make the
+# local changes. Each folder has its own .gitignore; these rules are the
+# backstop for the case where that file is deleted.
+/.cloud-attachments/
+/.freebuff/
+
+# Calendar exports. An .ics file is every event behind the private feed URL.
+*.ics
+
+# Local backups. The setup guide copies ~/.openjarvis to ~/.openjarvis.bak,
+# and that copy holds memory.db, config.toml and cloud-keys.env.
+*.bak
+*.backup

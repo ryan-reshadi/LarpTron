@@ -21,6 +21,12 @@ Free cloud models when they're faster, a local model when you're offline, and yo
 
 </div>
 
+> **This checkout runs local-first.** Ollama (`qwen2.5-coder:7b`) is the only inference provider
+> until you opt in to the cloud, and the risky tool groups (email, files, browser, desktop, screen,
+> clipboard, power) are off. The setup below still describes the upstream cloud-first install. The
+> setup and audit notes for this checkout are kept out of the repository, because they record one
+> machine's absolute paths, free disk space and installed models.
+
 > **Standing on the shoulders of giants.** Open Ultron is built on **[OpenJarvis](https://github.com/open-jarvis/OpenJarvis)**, the local-first personal AI framework by **Jon Saad-Falcon, Avanika Narayan and the team at Stanford's [Hazy Research](https://hazyresearch.stanford.edu/) and [Scaling Intelligence Lab](https://scalingintelligence.stanford.edu/)** ([paper](https://arxiv.org/abs/2605.17172) · [project site](https://openjarvis.stanford.edu/)). All of the agent, memory, skills and eval machinery is theirs. Ultron adds the voice assistant on top. Please go star **[their repo](https://github.com/open-jarvis/OpenJarvis)** too. Full credits [below](#credits-openjarvis).
 
 ---
