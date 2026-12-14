@@ -1,10 +1,12 @@
 <div align="center">
 
-<img src="assets/ultron-banner.png" alt="Open Ultron: a red neural-sphere logo next to the word ULTRON" width="820">
+<img src="assets/ultron-banner.png" alt="LarpTron: a red neural-sphere logo next to the word ULTRON" width="820">
 
-# Open Ultron
+# LarpTron
 
-### Your own voice AI assistant, running on your PC, for $0.
+### A spinoff of Open Ultron: your own voice AI assistant, running on your PC, for $0.
+
+**LarpTron is a spinoff of [Open Ultron](https://github.com/codeWithNitish01/OpenUltron), not the original project.** Open Ultron is by Nitish ([codeWithNitish01](https://github.com/codeWithNitish01)). This repository keeps that assistant and changes it to run local-first.
 
 Say **"Ultron"**. Ask anything. Get a spoken answer in under a second.<br>
 Free cloud models when they're faster, a local model when you're offline, and your data stays on your machine.
@@ -15,7 +17,7 @@ Free cloud models when they're faster, a local model when you're offline, and yo
 [![Local-first](https://img.shields.io/badge/local--first-127.0.0.1%20only-red)](#privacy-and-security)
 [![Built on OpenJarvis](https://img.shields.io/badge/built%20on-OpenJarvis%20(Stanford)-8c1515)](https://github.com/open-jarvis/OpenJarvis)
 
-[Quick start](#1-install) · [Free API keys](#3-free-nvidia-nemotron-api-key) · [Local LLM](#2-local-llm-ollama) · [Privacy](#privacy-and-security) · [Credits](#credits-openjarvis) · [Support](#support-ultron)
+[Quick start](#1-install) · [Free API keys](#3-free-nvidia-nemotron-api-key) · [Local LLM](#2-local-llm-ollama) · [Privacy](#privacy-and-security) · [Credits](#credits) · [Support](#support-open-ultron)
 
 <img src="assets/ultron-demo.gif" alt="The Ultron orb listening for its wake word, hearing a question, thinking, then speaking the answer" width="640">
 
@@ -27,7 +29,7 @@ Free cloud models when they're faster, a local model when you're offline, and yo
 > setup and audit notes for this checkout are kept out of the repository, because they record one
 > machine's absolute paths, free disk space and installed models.
 
-> **Standing on the shoulders of giants.** Open Ultron is built on **[OpenJarvis](https://github.com/open-jarvis/OpenJarvis)**, the local-first personal AI framework by **Jon Saad-Falcon, Avanika Narayan and the team at Stanford's [Hazy Research](https://hazyresearch.stanford.edu/) and [Scaling Intelligence Lab](https://scalingintelligence.stanford.edu/)** ([paper](https://arxiv.org/abs/2605.17172) · [project site](https://openjarvis.stanford.edu/)). All of the agent, memory, skills and eval machinery is theirs. Ultron adds the voice assistant on top. Please go star **[their repo](https://github.com/open-jarvis/OpenJarvis)** too. Full credits [below](#credits-openjarvis).
+> **Standing on the shoulders of giants.** This spinoff starts from **[Open Ultron](https://github.com/codeWithNitish01/OpenUltron)**, which is built on **[OpenJarvis](https://github.com/open-jarvis/OpenJarvis)**, the local-first personal AI framework by **Jon Saad-Falcon, Avanika Narayan and the team at Stanford's [Hazy Research](https://hazyresearch.stanford.edu/) and [Scaling Intelligence Lab](https://scalingintelligence.stanford.edu/)** ([paper](https://arxiv.org/abs/2605.17172) · [project site](https://openjarvis.stanford.edu/)). All of the agent, memory, skills and eval machinery is theirs. Open Ultron adds the voice assistant on top, and LarpTron changes it to local-first. Please go star **[OpenJarvis](https://github.com/open-jarvis/OpenJarvis)** and **[Open Ultron](https://github.com/codeWithNitish01/OpenUltron)** too. Full credits [below](#credits).
 
 ---
 
@@ -35,7 +37,7 @@ Free cloud models when they're faster, a local model when you're offline, and yo
 
 Most "personal" assistants send every word you say to someone else's server and charge you monthly for it. Ultron flips that:
 
-| | Typical cloud assistant | **Open Ultron** |
+| | Typical cloud assistant | **LarpTron** |
 |---|---|---|
 | Cost | Subscription | **Free** (NVIDIA + OpenRouter free tiers, or 100% local) |
 | Wake word + speech-to-text | In the cloud | **On your CPU, offline** |
@@ -288,7 +290,7 @@ See [CONTRIBUTING.md](CONTRIBUTING.md). Good first contributions: new wake-word 
 
 **Is my voice sent to the cloud?** No. The wake word and speech-to-text run locally. Only the text of your question goes to the cloud model, and only if you configured one.
 
-**Why "Ultron"?** A villain-red take on the personal assistant. The `openjarvis` import name is kept so upstream updates still merge cleanly.
+**Why "Ultron", and why "LarpTron"?** "Ultron" is the wake word and the name the assistant answers to, a villain-red take on the personal assistant. The `openjarvis` import name is kept so upstream updates still merge cleanly. "LarpTron" is the name of this spinoff repository.
 
 ---
 
@@ -302,9 +304,9 @@ See [CONTRIBUTING.md](CONTRIBUTING.md). Good first contributions: new wake-word 
 
 ---
 
-## Support Ultron
+## Support Open Ultron
 
-Ultron is free and always will be. If it saves you time and you'd like to say thanks, you can send a tip in **USDT on the Ethereum network (ERC-20)**:
+This donation address belongs to the original **Open Ultron** project, not to this spinoff. LarpTron is free as well, and a ⭐ on this repository is the best way to support it. If you want to tip the upstream project, it accepts **USDT on the Ethereum network (ERC-20)**:
 
 <div align="center">
 
@@ -318,7 +320,9 @@ Ultron is free and always will be. If it saves you time and you'd like to say th
 
 ---
 
-## Credits: OpenJarvis
+## Credits
+
+**Open Ultron is the project this spinoff starts from.** It is by Nitish ([codeWithNitish01](https://github.com/codeWithNitish01)) at [github.com/codeWithNitish01/OpenUltron](https://github.com/codeWithNitish01/OpenUltron). LarpTron keeps its assistant and its tooling, and changes the defaults to local-first. Please star the original too.
 
 Open Ultron would not exist without **[OpenJarvis](https://github.com/open-jarvis/OpenJarvis)**, created and owned by the **[open-jarvis](https://github.com/open-jarvis)** organization and developed at Stanford's **[Hazy Research](https://hazyresearch.stanford.edu/)** and **[Scaling Intelligence Lab](https://scalingintelligence.stanford.edu/)** ([Stanford SAIL](https://ai.stanford.edu/)), as part of the [Intelligence Per Watt](https://www.intelligence-per-watt.ai/) research initiative.
 
@@ -327,6 +331,8 @@ Open Ultron would not exist without **[OpenJarvis](https://github.com/open-jarvi
 **What comes from OpenJarvis:** the framework itself: the engine layer (Ollama, vLLM, cloud engines), agents, tools and registries, memory and storage backends, skills, connectors, channels, presets, the eval suite, the learning loop, the Rust security crates, the CLI and the base web/desktop UI.
 
 **What Open Ultron adds:** the voice assistant layer: desktop orb and tray app, offline "Ultron" wake word, the holographic HUD, the OmniRoute free-model engine with local fallback, the assistant brain and its tools (PC, browser, desktop control, reminders, calendar, Gmail, screen reading), the Ultron voice, Telegram voice notes, secret redaction for assistant tool output, and telemetry removal.
+
+**What LarpTron changes:** Ollama is the default provider and the cloud is opt-in, a tool policy keeps the risky groups off until you ask for them, speech uses local Piper instead of a cloud voice, and the per-machine setup notes stay out of the repository.
 
 Open Ultron is a derivative work used under the [Apache License 2.0](LICENSE); the original copyright notice is kept and attribution is in [NOTICE](NOTICE). Project site: [openjarvis.stanford.edu](https://openjarvis.stanford.edu/). If you use the framework in research, please cite the original paper:
 
@@ -342,7 +348,7 @@ Open Ultron is a derivative work used under the [Apache License 2.0](LICENSE); t
 }
 ```
 
-Ultron is an independent project and is not affiliated with or endorsed by the OpenJarvis authors, NVIDIA, OpenRouter or OmniRoute.
+LarpTron is an independent spinoff, not the Open Ultron project. It is not affiliated with or endorsed by Open Ultron, the OpenJarvis authors, NVIDIA, OpenRouter or OmniRoute.
 
 ## License
 
