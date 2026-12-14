@@ -1,6 +1,6 @@
 <div align="center">
 
-<img src="assets/ultron-banner.png" alt="LarpTron: a red neural-sphere logo next to the word ULTRON" width="820">
+<img src="assets/ultron-banner.png" alt="A red neural-sphere logo next to the word ULTRON, on upstream artwork" width="820">
 
 # LarpTron
 
@@ -23,11 +23,10 @@ Free cloud models when they're faster, a local model when you're offline, and yo
 
 </div>
 
-> **This checkout runs local-first.** Ollama (`qwen2.5-coder:7b`) is the only inference provider
+> **This spinoff runs local-first.** Ollama (`qwen2.5-coder:7b`) is the only inference provider
 > until you opt in to the cloud, and the risky tool groups (email, files, browser, desktop, screen,
-> clipboard, power) are off. The setup below still describes the upstream cloud-first install. The
-> setup and audit notes for this checkout are kept out of the repository, because they record one
-> machine's absolute paths, free disk space and installed models.
+> clipboard, power) are off. Steps 1 and 2 are all you need for that. Steps 3 to 5 add the cloud
+> path and are optional. The per-machine setup notes are kept out of this repository.
 
 > **Standing on the shoulders of giants.** This spinoff starts from **[Open Ultron](https://github.com/codeWithNitish01/OpenUltron)**, which is built on **[OpenJarvis](https://github.com/open-jarvis/OpenJarvis)**, the local-first personal AI framework by **Jon Saad-Falcon, Avanika Narayan and the team at Stanford's [Hazy Research](https://hazyresearch.stanford.edu/) and [Scaling Intelligence Lab](https://scalingintelligence.stanford.edu/)** ([paper](https://arxiv.org/abs/2605.17172) · [project site](https://openjarvis.stanford.edu/)). All of the agent, memory, skills and eval machinery is theirs. Open Ultron adds the voice assistant on top, and LarpTron changes it to local-first. Please go star **[OpenJarvis](https://github.com/open-jarvis/OpenJarvis)** and **[Open Ultron](https://github.com/codeWithNitish01/OpenUltron)** too. Full credits [below](#credits).
 
@@ -52,8 +51,8 @@ Most "personal" assistants send every word you say to someone else's server and 
 - 🎙️ **Hands-free voice.** Offline "Ultron" wake word + faster-whisper speech-to-text, a deep metallic voice (Edge neural TTS, or fully offline SAPI).
 - 🔴 **Floating orb + holographic HUD.** An always-on-top neural orb on your desktop, and a full-screen sci-fi HUD with live transcript at `/ultron`.
 - ⚡ **Sub-second replies.** Instant local path for time, volume, media, brightness, lock and app launching (~0.1 s, no model call). Cloud replies stream sentence by sentence.
-- 🆓 **Free cloud brain.** NVIDIA Nemotron + OpenRouter `:free` models through [OmniRoute](https://github.com/cheaper-inference/OmniRoute), with automatic fallback between them.
-- 🏠 **Local fallback.** Any [Ollama](https://ollama.com) model (default `qwen3.5:2b`, runs on a 4 GB GPU).
+- 🆓 **Free cloud brain, opt-in.** NVIDIA Nemotron + OpenRouter `:free` models through [OmniRoute](https://github.com/cheaper-inference/OmniRoute), with automatic fallback between them. Off until you set `ULTRON_PROVIDER=cloud`.
+- 🏠 **Local by default.** Any [Ollama](https://ollama.com) model; this spinoff uses `qwen2.5-coder:7b` unless you set `ULTRON_LOCAL_MODEL`.
 - 🧰 **Real tools.** Weather, web search, reminders + morning brief, Google Calendar, Gmail (read + draft), memory, files, clipboard, media keys, open/close apps, browser automation, "what's on my screen".
 - 📱 **Telegram bot.** Text or voice notes in, voice replies out, locked to your own chat.
 - 🛡️ **Safety built in.** Secret/OTP/card redaction before anything reaches a model, approval gates on side effects, an action log, CSRF + DNS-rebinding protection.
@@ -140,7 +139,7 @@ NVIDIA hosts Nemotron models for free (rate-limited) on its developer API.
 
 ## 4. OmniRoute (free model router)
 
-OmniRoute is a local OpenAI-compatible gateway. Ultron sends every chat to it, and it tries your free models in order, falling back automatically.
+OmniRoute is a local OpenAI-compatible gateway. This step is optional: LarpTron answers with Ollama by default. With `ULTRON_PROVIDER=cloud`, every chat goes to OmniRoute, which tries your free models in order and falls back automatically.
 
 1. Install and start it:
 
@@ -188,15 +187,17 @@ GOOGLE_CALENDAR_ICS=
 
 # Optional tuning
 ULTRON_HOME_CITY=
-OMNIROUTE_LOCAL_FALLBACK=qwen3.5:2b
+OMNIROUTE_LOCAL_FALLBACK=qwen2.5-coder:7b
 ```
 
-Then set the model in `~/.openjarvis/config.toml`:
+Only if you chose the cloud path, set the cloud model in `~/.openjarvis/config.toml`:
 
 ```toml
 [intelligence]
 default_model = "ultron-free"
 ```
+
+Without this, LarpTron answers with Ollama and `qwen2.5-coder:7b`.
 
 ---
 
