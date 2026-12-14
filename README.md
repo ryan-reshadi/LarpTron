@@ -266,6 +266,25 @@ uv run ultron doctor              # check your setup
 
 Presets (`morning-digest-*`, `deep-research`, `code-assistant`, `scheduled-monitor`, `chat-simple`), skills, memory, agents and evals are documented in [`docs/`](docs/).
 
+## OpenUltron missions
+
+Long coding missions run through a local orchestrator with separate supervisor,
+implementer and reviewer sessions, isolated Git worktrees and a standalone
+Change Integration Manager. Reasoning is remote; every decision (workspace,
+patch, integration, acceptance) is deterministic and audited. Paid inference is
+off by default and local models are refused.
+
+```bash
+uv run ultron mission status
+uv run ultron mission create "Add a greeting file" --project <git-repo> \
+  --plan "Add greet.txt" --criteria "greet.txt exists"
+```
+
+Architecture: [`docs/architecture/openultron.md`](docs/architecture/openultron.md).
+Integration service: [`docs/cim/`](docs/cim/).
+Specification: [`docs/OPENULTRON_MISSION.md`](docs/OPENULTRON_MISSION.md).
+Configuration examples: [`configs/ultron/examples/`](configs/ultron/examples/).
+
 ## Contributing
 
 ```bash

@@ -1,0 +1,13 @@
+{
+  "models": [
+    {
+      "provider": "opencode",
+      "model": "free-model-1",
+      "cost_class": "free",
+      "source": "opencode-free-tier",
+      "tools": true,
+      "streaming": true,
+      "context_size": 200000
+    }
+  ]
+}
