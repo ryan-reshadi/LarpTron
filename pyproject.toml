@@ -277,7 +277,9 @@ exclude = [
 artifacts = ["/src/ultron/server/static/**"]
 
 [tool.hatch.build.targets.wheel]
-packages = ["src/ultron"]
+# change_integration_manager is a standalone package: it imports nothing from
+# ultron, and can be extracted on its own. See docs/cim/.
+packages = ["src/ultron", "src/change_integration_manager"]
 artifacts = ["/src/ultron/server/static/**"]
 exclude = [
     "/src/ultron/agents/claude_code_runner",
@@ -337,6 +339,8 @@ select = ["E", "F", "I", "W"]
 "src/ultron/channels/telegram.py" = ["E501"]
 "src/ultron/engine/openai_compat_engines.py" = ["E501"]
 "tests/analytics/test_{opt_in,preferences}.py" = ["E501"]
+# CIM tests build unified diffs inline; long fixture lines are clearer unsplit.
+"tests/cim/*.py" = ["E501"]
 
 [dependency-groups]
 dev = [

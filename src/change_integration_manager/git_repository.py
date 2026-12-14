@@ -1,0 +1,308 @@
+"""A Git implementation of ``RepositoryPort``.
+
+Staging is a detached worktree at the accepted revision. A failed check
+removes the worktree and leaves the accepted branch untouched. Integration is
+a fast-forward only: if the accepted branch moved, the fast-forward fails and
+the change is revalidated instead of overwriting another agent's work.
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import shutil
+import subprocess
+import tempfile
+import time
+from pathlib import Path
+from typing import Mapping, Sequence
+
+from change_integration_manager.contracts import PatchOutcome, TestEvidence
+
+CONFLICT_MARKERS = ("CONFLICT", "patch does not apply", "does not exist in index")
+_SHA = re.compile(r"^[0-9a-f]{7,64}$")
+
+
+class RepositoryError(RuntimeError):
+    """A version-control operation failed."""
+
+
+class GitRepository:
+    """Project paths plus Git commands. No shell, no interactive prompts."""
+
+    def __init__(
+        self,
+        roots: Mapping[str, str] | None = None,
+        *,
+        git: str = "git",
+        staging_root: str = "",
+        author_name: str = "OpenUltron CIM",
+        author_email: str = "cim@openultron.local",
+        timeout: float = 300.0,
+    ) -> None:
+        self.roots = dict(roots or {})
+        self.git = git
+        self.staging_root = staging_root
+        self.author_name = author_name
+        self.author_email = author_email
+        self.timeout = timeout
+
+    # -- helpers --------------------------------------------------------
+    def project_root(self, project_id: str) -> str:
+        root = self.roots.get(project_id)
+        if root is None and os.path.isdir(project_id):
+            root = project_id
+        if not root:
+            raise RepositoryError(f"unknown project {project_id!r}")
+        resolved = str(Path(root).expanduser().resolve())
+        if not os.path.isdir(resolved):
+            raise RepositoryError(f"project path {resolved} does not exist")
+        return resolved
+
+    def _run(
+        self,
+        args: Sequence[str],
+        *,
+        cwd: str,
+        check: bool = True,
+    ) -> subprocess.CompletedProcess[str]:
+        executable = shutil.which(self.git) or self.git
+        env = dict(os.environ)
+        env["GIT_TERMINAL_PROMPT"] = "0"
+        env["GIT_ASKPASS"] = "echo"
+        try:
+            completed = subprocess.run(  # noqa: S603 - argv, no shell
+                [executable, *args],
+                cwd=cwd,
+                capture_output=True,
+                text=True,
+                timeout=self.timeout,
+                check=False,
+                env=env,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise RepositoryError(
+                f"git {' '.join(args)} timed out after {self.timeout:.0f} s"
+            ) from exc
+        except OSError as exc:
+            raise RepositoryError(f"git is not runnable: {exc}") from exc
+        if check and completed.returncode != 0:
+            raise RepositoryError(
+                f"git {' '.join(args)} failed ({completed.returncode}): "
+                f"{(completed.stderr or completed.stdout).strip()[:800]}"
+            )
+        return completed
+
+    # -- RepositoryPort -------------------------------------------------
+    def head(self, project_id: str) -> str:
+        stdout = self._run(
+            ["rev-parse", "HEAD"], cwd=self.project_root(project_id)
+        ).stdout.strip()
+        if not _SHA.match(stdout):
+            raise RepositoryError(f"unexpected HEAD value {stdout!r}")
+        return stdout
+
+    def is_clean(self, project_id: str) -> bool:
+        stdout = self._run(
+            ["status", "--porcelain"], cwd=self.project_root(project_id)
+        ).stdout
+        return stdout.strip() == ""
+
+    def create_staging(self, project_id: str, base_revision: str) -> str:
+        if not _SHA.match(base_revision):
+            raise RepositoryError(f"invalid base revision {base_revision!r}")
+        root = self.staging_root
+        if root:
+            Path(root).mkdir(parents=True, exist_ok=True)
+        path = tempfile.mkdtemp(
+            prefix=f"cim-{project_id.replace('/', '-')[:20]}-",
+            dir=root or None,
+        )
+        # ``git worktree add`` refuses an existing directory that is not empty.
+        shutil.rmtree(path, ignore_errors=True)
+        try:
+            self._run(
+                ["worktree", "add", "--detach", path, base_revision],
+                cwd=self.project_root(project_id),
+            )
+        except RepositoryError:
+            shutil.rmtree(path, ignore_errors=True)
+            raise
+        return path
+
+    def apply_patch(self, staging_path: str, patch: str) -> PatchOutcome:
+        if not patch.strip():
+            return PatchOutcome(ok=False, detail="the patch is empty")
+        # Binary mode: a text-mode write would turn LF into CRLF on Windows and
+        # the patch would no longer match an LF working tree.
+        handle = tempfile.NamedTemporaryFile("wb", suffix=".patch", delete=False)
+        try:
+            handle.write(patch.encode("utf-8", "replace"))
+            handle.close()
+            completed = self._run(
+                ["apply", "--3way", "--whitespace=nowarn", handle.name],
+                cwd=staging_path,
+                check=False,
+            )
+        finally:
+            try:
+                os.unlink(handle.name)
+            except OSError:
+                pass
+        detail = f"{completed.stdout}\n{completed.stderr}".strip()
+        if completed.returncode == 0:
+            files = self._changed_files(staging_path)
+            return PatchOutcome(ok=True, files=files, detail=detail)
+        conflicts: list[str] = []
+        for line in detail.splitlines():
+            if any(marker in line for marker in CONFLICT_MARKERS):
+                conflicts.append(line.strip()[:300])
+        return PatchOutcome(ok=False, conflicts=conflicts[:20], detail=detail[:4000])
+
+    def _changed_files(self, staging_path: str) -> list[str]:
+        completed = self._run(["status", "--porcelain"], cwd=staging_path, check=False)
+        files: list[str] = []
+        for line in completed.stdout.splitlines():
+            path = line[3:].strip()
+            if " -> " in path:
+                path = path.split(" -> ", 1)[1]
+            if path:
+                files.append(path)
+        return files
+
+    def commit(self, staging_path: str, message: str) -> str:
+        self._run(["add", "-A"], cwd=staging_path)
+        staged = self._run(
+            ["diff", "--cached", "--name-only"], cwd=staging_path
+        ).stdout.strip()
+        if not staged:
+            raise RepositoryError("there is nothing to commit in the staging tree")
+        self._run(
+            [
+                "-c",
+                f"user.name={self.author_name}",
+                "-c",
+                f"user.email={self.author_email}",
+                "commit",
+                "--no-verify",
+                "-m",
+                message[:2000] or "Integrate a change proposal",
+            ],
+            cwd=staging_path,
+        )
+        revision = self._run(["rev-parse", "HEAD"], cwd=staging_path).stdout.strip()
+        if not _SHA.match(revision):
+            raise RepositoryError(f"unexpected commit id {revision!r}")
+        return revision
+
+    def remove_staging(self, staging_path: str) -> None:
+        if not staging_path:
+            return
+        project = self._project_for_staging(staging_path)
+        if project:
+            completed = self._run(
+                ["worktree", "remove", "--force", staging_path],
+                cwd=project,
+                check=False,
+            )
+            if completed.returncode == 0:
+                return
+        shutil.rmtree(staging_path, ignore_errors=True)
+
+    def _project_for_staging(self, staging_path: str) -> str:
+        common = self._run(
+            ["rev-parse", "--git-common-dir"],
+            cwd=staging_path,
+            check=False,
+        )
+        if common.returncode != 0:
+            return ""
+        git_dir = common.stdout.strip()
+        if not git_dir:
+            return ""
+        resolved = Path(git_dir)
+        if not resolved.is_absolute():
+            resolved = Path(staging_path) / resolved
+        # <project>/.git  -> <project>
+        return str(resolved.parent)
+
+    def fast_forward(self, project_id: str, revision: str) -> bool:
+        project = self.project_root(project_id)
+        before = self.head(project_id)
+        if before == revision:
+            return True
+        completed = self._run(
+            ["merge", "--ff-only", revision], cwd=project, check=False
+        )
+        if completed.returncode != 0:
+            return False
+        return self.head(project_id) == revision
+
+    def diff(self, project_id: str, base_revision: str, revision: str) -> str:
+        completed = self._run(
+            ["diff", "--no-color", "--no-ext-diff", base_revision, revision, "--"],
+            cwd=self.project_root(project_id),
+            check=False,
+        )
+        if completed.returncode != 0:
+            return ""
+        return completed.stdout
+
+    def revert(self, project_id: str, revision: str, message: str) -> str:
+        project = self.project_root(project_id)
+        self._run(
+            [
+                "-c",
+                f"user.name={self.author_name}",
+                "-c",
+                f"user.email={self.author_email}",
+                "revert",
+                "--no-edit",
+                revision,
+            ],
+            cwd=project,
+        )
+        return self.head(project_id)
+
+    # -- test/CI helper -------------------------------------------------
+    def run_checks(
+        self,
+        staging_path: str,
+        commands: Sequence[str],
+        *,
+        timeout: float = 900.0,
+    ) -> list[TestEvidence]:
+        """Run configured checks with a shell, one at a time."""
+        evidence: list[TestEvidence] = []
+        for command in commands:
+            started = time.monotonic()
+            try:
+                completed = subprocess.run(  # noqa: S602 - configured project checks
+                    command,
+                    cwd=staging_path,
+                    shell=True,
+                    capture_output=True,
+                    text=True,
+                    timeout=timeout,
+                    check=False,
+                )
+                passed = completed.returncode == 0
+                output = (completed.stdout or "") + (completed.stderr or "")
+                summary = f"exit {completed.returncode}"
+            except subprocess.TimeoutExpired:
+                passed = False
+                output = ""
+                summary = f"timed out after {timeout:.0f} s"
+            evidence.append(
+                TestEvidence(
+                    command=command,
+                    passed=passed,
+                    summary=summary,
+                    output=output[-8000:],
+                    duration_seconds=time.monotonic() - started,
+                )
+            )
+        return evidence
+
+
+__all__ = ["CONFLICT_MARKERS", "GitRepository", "RepositoryError"]
