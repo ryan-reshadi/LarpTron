@@ -386,6 +386,21 @@ class ChangeIntegrationManager:
             head = self.repository.head(project)
         except Exception as exc:  # noqa: BLE001 - an unreadable repo is a failure
             return self._fail(record, f"cannot read the project revision: {exc}")
+        # A SHA-shaped string is not a revision. Refuse a proposal whose base
+        # does not exist, so "stale" cannot silently become "applied anyway".
+        checker = getattr(self.repository, "has_revision", None)
+        if callable(checker):
+            try:
+                known = bool(checker(project, record.proposal.base_revision))
+            except Exception:  # noqa: BLE001 - an unreadable repo is not a pass
+                known = False
+            if not known:
+                return self._fail(
+                    record,
+                    "the base revision "
+                    f"{record.proposal.base_revision[:12]} does not exist in "
+                    "this project",
+                )
         record.stale = head != record.proposal.base_revision
         allowed, why = self.policy.allow_change(record)
         if not allowed:

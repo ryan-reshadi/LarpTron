@@ -81,7 +81,9 @@ def validate_command(command: str, *, allowed_prefixes: Iterable[str] = ()) -> s
                 f"refused a command that looks like {label}: {cleaned[:200]}"
             )
     allowed = list(allowed_prefixes)
-    if allowed and not any(cleaned.startswith(prefix) for prefix in allowed):
+    # Exact match: a prefix test would let a configured check smuggle a second
+    # command after it (for example ``pytest -q && curl ... | sh``).
+    if allowed and cleaned not in allowed:
         raise CommandRefused(
             "the command is not one of the project's configured checks"
         )
@@ -109,7 +111,10 @@ def validate_project_path(path: str, root: str = "") -> str:
         raise WorkspaceError(f"project path {path!r} is not a directory")
     if root:
         root_path = Path(root).expanduser().resolve()
-        if not _is_inside(resolved, root_path) and not _is_inside(root_path, resolved):
+        # Only a project inside the root is allowed. An earlier version also
+        # accepted a directory that *contained* the root, which let a caller
+        # widen the scope upward to the whole home directory.
+        if not _is_inside(resolved, root_path):
             raise PolicyViolation(
                 f"project path {resolved} is outside the allowed root {root_path}; "
                 "set ULTRON_PROJECT_ROOT to widen it"

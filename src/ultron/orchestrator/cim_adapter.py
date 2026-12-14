@@ -82,6 +82,9 @@ class DynamicRepository:
     def is_clean(self, project_id: str) -> bool:
         return self._repo(project_id).is_clean(project_id)
 
+    def has_revision(self, project_id: str, revision: str) -> bool:
+        return self._repo(project_id).has_revision(project_id, revision)
+
     def create_staging(self, project_id: str, base_revision: str) -> str:
         return self._repo(project_id).create_staging(project_id, base_revision)
 

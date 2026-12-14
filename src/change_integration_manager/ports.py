@@ -28,6 +28,9 @@ class RepositoryPort(Protocol):
     def is_clean(self, project_id: str) -> bool:
         """True when the accepted tree has no uncommitted changes."""
 
+    def has_revision(self, project_id: str, revision: str) -> bool:
+        """True when this commit exists in the project's history."""
+
     def create_staging(self, project_id: str, base_revision: str) -> str:
         """Create an isolated staging tree at ``base_revision``; return its path."""
 

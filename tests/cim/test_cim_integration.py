@@ -598,6 +598,7 @@ class TestConcurrencyAndRecovery:
                 **proposal(repo, change_id="change-x", new="VALUE = 9\n").to_dict(),
                 "change_id": "change-2",
                 "project_id": "other",
+                "base_revision": other_repo.head(),
                 "changed_files": ["main.c"],
                 "patch": _patch(
                     "main.c",

@@ -257,8 +257,10 @@ for _state in (
             MissionState.READY,
             MissionState.PLANNING,
             MissionState.RUNNING,
+            MissionState.IMPLEMENTATION_COMPLETE,
             MissionState.REVIEW_PENDING,
             MissionState.INTEGRATION_PENDING,
+            MissionState.ACCEPTANCE_PENDING,
             MissionState.CANCELLED,
             MissionState.FAILED,
         }
@@ -277,6 +279,24 @@ MISSION_BLOCKED = frozenset(
         MissionState.NEEDS_CLARIFICATION,
     }
 )
+
+
+def mission_scope_digest(mission: "Mission") -> str:
+    """A stable fingerprint of what the user was shown when approving."""
+    import hashlib
+    import json
+
+    payload = {
+        "goal": mission.goal,
+        "plan": mission.plan,
+        "acceptance_criteria": mission.acceptance_criteria,
+        "project_path": mission.project_path,
+        "priority": mission.priority,
+        "risk": mission.metadata.get("risk"),
+        "permissions": mission.metadata.get("permissions"),
+    }
+    encoded = json.dumps(payload, sort_keys=True, default=str).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()
 
 
 def ensure_mission_move(current: MissionState, target: MissionState) -> None:

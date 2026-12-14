@@ -407,7 +407,35 @@ class ProposalApplier:
             MissionState.REJECTED,
         }:
             raise InvalidState(f"mission {mission.mission_id} is {mission.state}")
+        if (
+            proposal.expected_version is not None
+            and proposal.expected_version != mission.revision
+        ):
+            raise StaleVersion(
+                f"mission {mission.mission_id} is at revision {mission.revision}, "
+                f"not {proposal.expected_version}"
+            )
         changes = dict(proposal.mission_changes)
+        # An approval binds to the scope the user saw. Work that was already
+        # approved or started cannot quietly change its goal, plan or criteria
+        # and keep the approval.
+        scope = {"goal", "plan", "acceptance_criteria"}
+        if scope & set(changes):
+            if mission.metadata.get("approval"):
+                raise PolicyViolation(
+                    f"mission {mission.mission_id} was approved with a different "
+                    "scope; create a new mission for a changed goal or plan"
+                )
+            if MissionState(mission.state) not in {
+                MissionState.CREATED,
+                MissionState.READY,
+                MissionState.PLANNING,
+                MissionState.AWAITING_USER_APPROVAL,
+            }:
+                raise InvalidState(
+                    f"mission {mission.mission_id} is {mission.state}; its scope "
+                    "cannot change after the work started"
+                )
         if "plan" in changes:
             changes["plan"] = [dict(item) for item in changes["plan"]]
         updated = self.store.update_mission_fields(mission.mission_id, changes)

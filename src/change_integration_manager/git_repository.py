@@ -108,6 +108,17 @@ class GitRepository:
         ).stdout
         return stdout.strip() == ""
 
+    def has_revision(self, project_id: str, revision: str) -> bool:
+        """A base revision must be a real commit, not just a SHA-shaped string."""
+        if not _SHA.match(revision or ""):
+            return False
+        completed = self._run(
+            ["cat-file", "-e", f"{revision}^{{commit}}"],
+            cwd=self.project_root(project_id),
+            check=False,
+        )
+        return completed.returncode == 0
+
     def create_staging(self, project_id: str, base_revision: str) -> str:
         if not _SHA.match(base_revision):
             raise RepositoryError(f"invalid base revision {base_revision!r}")

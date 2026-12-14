@@ -11,6 +11,7 @@ Every stage is a durable queue item, so a restart can resume or reconcile it.
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import threading
 import time
@@ -426,6 +427,55 @@ class MissionScheduler:
         }:
             self._enqueue(mission, lane="integration", kind="integrate")
             return JobResult(status="redispatched", detail="already implemented")
+        if state in {MissionState.ACCEPTANCE_PENDING, MissionState.REVIEW_PENDING}:
+            change_id = self._change_id_of(mission, item)
+            if change_id:
+                self._enqueue(
+                    mission,
+                    lane="review",
+                    kind="review_mission",
+                    payload={"change_id": change_id},
+                    key_suffix=f":{change_id}",
+                )
+                return JobResult(
+                    status="redispatched", detail="already integrated; review continues"
+                )
+        # A crash between submission and integration must not run the
+        # implementer again: the change already exists, so integration resumes.
+        submitted = self._already_submitted(mission)
+        if submitted is not None and state in {
+            MissionState.READY,
+            MissionState.SCHEDULED,
+            MissionState.RUNNING,
+            MissionState.PLANNING,
+        }:
+            try:
+                mission = self.store.transition_mission(
+                    mission.mission_id,
+                    MissionState.IMPLEMENTATION_COMPLETE,
+                    reason="a submitted change was recovered",
+                )
+            except OrchestratorError:
+                mission = self.store.require_mission(mission.mission_id)
+            self._enqueue(
+                mission,
+                lane="integration",
+                kind="integrate",
+                payload={"change_id": submitted.change_id},
+                key_suffix=f":{submitted.change_id}",
+            )
+            self.store.append_audit(
+                "mission_resumed_before_integration",
+                actor="openultron",
+                subject_type="mission",
+                subject_id=mission.mission_id,
+                mission_id=mission.mission_id,
+                message=f"change {submitted.change_id} already submitted",
+            )
+            return JobResult(
+                status="redispatched",
+                detail="a submitted change already exists; integration continues",
+            )
         token = self.token_for(mission.mission_id)
         if token.cancelled:
             return JobResult(status="skipped", detail="cancelled")
@@ -744,7 +794,25 @@ class MissionScheduler:
             else:
                 record = self.cim.submit(proposal)
         except DuplicateChange:
-            record = self.cim.get(change_id)
+            # Either this change id is already known, or the same patch was
+            # integrated under another id after a crash. Resume that record
+            # instead of failing the mission or integrating twice.
+            record = self._change_by_patch(project, patch, change_id)
+            if record is None:
+                return self._fail_mission(
+                    mission,
+                    f"change {change_id} was refused as a duplicate and no "
+                    "matching change exists to resume",
+                )
+            self.store.append_audit(
+                "change_deduplicated",
+                actor="openultron",
+                subject_type="change",
+                subject_id=record.change_id,
+                mission_id=mission.mission_id,
+                message="an identical patch already exists; resuming it",
+            )
+            change_id = record.change_id
         except (CimInvalidProposal, CimInvalidTransition) as exc:
             return self._fail_mission(
                 mission, f"the change proposal was refused: {exc}"
@@ -829,6 +897,51 @@ class MissionScheduler:
         return JobResult(status="failed", detail=reason, mission_id=mission.mission_id)
 
     # -- integration ----------------------------------------------------
+    def _change_by_patch(
+        self, project: str, patch: str, change_id: str
+    ) -> Any:
+        """Find a change that already carries this patch, or this change id."""
+        try:
+            return self.cim.get(change_id)
+        except Exception:  # noqa: BLE001 - the id may be new after a restart
+            pass
+        digest = hashlib.sha256(patch.encode("utf-8", "replace")).hexdigest()
+        try:
+            candidates = self.cim.list(
+                project_id=project,
+                statuses=[ChangeStatus.INTEGRATED.value],
+                limit=500,
+            )
+        except Exception:  # noqa: BLE001 - no readable history means no resume
+            return None
+        for candidate in candidates:
+            candidate_digest = hashlib.sha256(
+                candidate.proposal.patch.encode("utf-8", "replace")
+            ).hexdigest()
+            if candidate_digest == digest:
+                return candidate
+        return None
+
+    def _already_submitted(self, mission: Mission) -> Any:
+        """The change this mission already handed to the CIM, if still usable."""
+        change_id = str(mission.metadata.get("last_change") or "")
+        if not change_id:
+            return None
+        try:
+            record = self.cim.get(change_id)
+        except Exception:  # noqa: BLE001
+            return None
+        if record.status in {
+            ChangeStatus.FAILED,
+            ChangeStatus.REJECTED,
+            ChangeStatus.CANCELLED,
+            ChangeStatus.ESCALATED,
+            ChangeStatus.REVISION_REQUESTED,
+            ChangeStatus.REVISION_IN_PROGRESS,
+        }:
+            return None
+        return record
+
     def _change_id_of(self, mission: Mission, item: QueueItem) -> str:
         direct = str(item.payload.get("change_id") or "")
         if direct:
@@ -880,6 +993,62 @@ class MissionScheduler:
         mirror_change(self.store, record)
         mission = self.store.require_mission(mission.mission_id)
         status = record.status
+        if (
+            status is ChangeStatus.INTEGRATED
+            and MissionState(mission.state) is MissionState.REVISION_REQUIRED
+        ):
+            # The integrated change was reverted after a failed review; review
+            # it again would inspect work that is no longer accepted.
+            review = dict(mission.result.get("review") or {})
+            findings = "\n".join(
+                f"- {item.get('issue')}: {item.get('required_change')}"
+                for item in review.get("findings") or []
+            ) or str(review.get("summary") or "the reviewer requires changes")
+            attempt = int(mission.metadata.get("review_revisions") or 1)
+            self.store.enqueue(
+                lane="implementation",
+                kind="revise_change",
+                priority=mission.priority,
+                mission_id=mission.mission_id,
+                payload={
+                    "mode": "post_review",
+                    "change_id": change_id,
+                    "attempt": attempt,
+                    "instructions": findings,
+                },
+                dedupe_key=f"revise_change:{mission.mission_id}:review:{attempt}",
+            )
+            return JobResult(
+                status="revision_required",
+                detail="the change was reverted; a revision is expected",
+                mission_id=mission.mission_id,
+            )
+        if (
+            status is ChangeStatus.REVISION_REQUESTED
+            and MissionState(mission.state) is MissionState.REVISION_REQUIRED
+        ):
+            request = dict(record.validation.get("last_revision_request") or {})
+            attempt = int(
+                request.get("attempt") or record.proposal.revision_attempt or 1
+            )
+            self.store.enqueue(
+                lane="implementation",
+                kind="revise_change",
+                priority=mission.priority,
+                mission_id=mission.mission_id,
+                payload={
+                    "mode": "conflict",
+                    "change_id": change_id,
+                    "attempt": attempt,
+                    "instructions": str(request.get("instructions") or ""),
+                },
+                dedupe_key=f"revise:{change_id}:{attempt}",
+            )
+            return JobResult(
+                status="revision_required",
+                detail="the change still needs a revision",
+                mission_id=mission.mission_id,
+            )
         if status is ChangeStatus.INTEGRATED:
             self.store.append_audit(
                 "change_integrated",

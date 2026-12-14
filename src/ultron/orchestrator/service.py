@@ -140,6 +140,8 @@ class Orchestrator:
         self.permissions = PermissionPolicy()
         self.speech = SpeechIO(config=config)
         self.missions = MissionService(self.store, config)
+        # A resume needs the CIM record to choose the correct next job.
+        self.missions.cim = self.cim
         self.commands = CommandService(
             self.store,
             config,

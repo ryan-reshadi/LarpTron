@@ -14,6 +14,7 @@ from ultron.orchestrator.models import (
     Task,
     TaskState,
     ensure_mission_move,
+    mission_scope_digest,
 )
 
 
@@ -92,8 +93,22 @@ class MissionService:
                 f"mission {mission_id} is {mission.state}; it is not waiting for "
                 "approval"
             )
+        # The approval binds to the exact scope the user saw. A later change to
+        # the goal, plan, criteria, project or risk is refused (see
+        # ``ProposalApplier._update_mission``).
         approved = self.store.transition_mission(
-            mission_id, MissionState.READY, reason="approved by the user"
+            mission_id,
+            MissionState.READY,
+            reason="approved by the user",
+            metadata={
+                **mission.metadata,
+                "approval": {
+                    "digest": mission_scope_digest(mission),
+                    "mission_revision": mission.revision,
+                    "approved_at": _now(),
+                    "approved_by": "user",
+                },
+            },
         )
         self.store.append_audit(
             "mission_approved",
@@ -175,18 +190,87 @@ class MissionService:
     def enqueue_run(
         self, mission: Mission, *, delay: float = 0.0, stage: str = "run"
     ) -> None:
+        """Queue the job that continues this mission from its current state.
+
+        A resumed mission must not restart from the implementer when it had
+        already submitted, integrated or reviewed a change; the recorded state
+        decides the lane, never a generic "run" job.
+        """
         if self._enqueue_hook is not None:
             self._enqueue_hook(mission, stage, delay)
             return
+        lane, kind, payload = self._continuation(mission, stage=stage)
+        dedupe = f"{kind}:{mission.mission_id}"
+        if payload.get("change_id"):
+            dedupe += f":{payload['change_id']}"
         self.store.enqueue(
-            lane="planning",
-            kind="run_mission",
+            lane=lane,
+            kind=kind,
             priority=mission.priority,
             mission_id=mission.mission_id,
-            payload={"stage": stage},
+            payload=payload,
             available_at=0.0 if delay <= 0 else _now() + delay,
-            dedupe_key=f"run:{mission.mission_id}",
+            dedupe_key=dedupe,
         )
+
+    def _continuation(
+        self, mission: Mission, *, stage: str = "run"
+    ) -> tuple[str, str, dict[str, Any]]:
+        bet = self._cim_change(mission)
+        state = MissionState(mission.state)
+        change_id = str(mission.metadata.get("last_change") or "")
+        raw_status = getattr(bet, "status", None) if bet is not None else None
+        status = getattr(raw_status, "value", raw_status) or ""
+        if state in {MissionState.ACCEPTANCE_PENDING, MissionState.REVIEW_PENDING}:
+            return (
+                "review",
+                "review_mission",
+                {"stage": "review", "change_id": change_id},
+            )
+        if state is MissionState.REVISION_REQUIRED:
+            request = {}
+            if bet is not None:
+                request = dict(
+                    getattr(bet, "validation", {}).get("last_revision_request") or {}
+                )
+            attempt = int(
+                request.get("attempt")
+                or getattr(getattr(bet, "proposal", None), "revision_attempt", 0)
+                or 1
+            )
+            return (
+                "implementation",
+                "revise_change",
+                {
+                    "stage": "revise",
+                    "change_id": change_id,
+                    "attempt": attempt,
+                    "mode": (
+                        "conflict" if status == "revision_requested" else "post_review"
+                    ),
+                    "instructions": str(request.get("instructions") or ""),
+                },
+            )
+        if state in {
+            MissionState.INTEGRATION_PENDING,
+            MissionState.IMPLEMENTATION_COMPLETE,
+        } and change_id:
+            return (
+                "integration",
+                "integrate",
+                {"stage": "integrate", "change_id": change_id},
+            )
+        return "planning", "run_mission", {"stage": stage}
+
+    def _cim_change(self, mission: Mission) -> Any:
+        change_id = str(mission.metadata.get("last_change") or "")
+        cim = getattr(self, "cim", None)
+        if not change_id or cim is None:
+            return None
+        try:
+            return cim.get(change_id)
+        except Exception:  # noqa: BLE001 - an unknown change is not resumable here
+            return None
 
     # -- task helpers ---------------------------------------------------
     def set_task_state(self, task_id: str, state: TaskState) -> Task:
