@@ -56,7 +56,7 @@ committed and unchanged.
 | CIM: validation, duplicate patch refusal, three-way apply, conflict dispatch, revision, checks, review verdicts, recovery, status | `tests/cim` (63 tests) |
 | CIM is standalone | `tests/cim` imports no `ultron`; `pyproject.toml` lists both packages |
 
-Last full run of the new suites: **192 passed** (`tests/orchestrator` 129 +
+Last full run of the new suites: **193 passed** (`tests/orchestrator` 130 +
 `tests/cim` 63), `ruff check` clean on the new packages.
 
 ## End-to-end state (deterministic runtime)

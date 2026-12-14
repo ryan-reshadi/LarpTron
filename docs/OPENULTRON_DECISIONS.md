@@ -257,7 +257,7 @@ package can be reasoned about, tested and removed without touching either.
 contract); a second repository (loses shared packaging and tests); a service
 process per role (operational cost with no benefit on one machine).
 
-**Evidence:** `tests/orchestrator/` (129 tests) runs the whole pipeline with a
+**Evidence:** `tests/orchestrator/` (130 tests) runs the whole pipeline with a
 real Git project and a deterministic runtime; `tests/workers/` is untouched and
 still passes.
 
@@ -417,6 +417,8 @@ requires).
 **Evidence:** `tests/orchestrator/test_orchestrator_live_stub.py`: happy path to
 `accepted` with a clean tree, the `say` path, a forced conflict revised into
 acceptance with the identical patch refused, an HTTP 500 and a missing reply.
+The stub binds an ephemeral port; the suite has run three times back to back
+from a fresh clone of `origin/main` with the same result.
 
 **Revisit when:** a real OpenCode server is available; keep the stub tests and
 add one live contract run.

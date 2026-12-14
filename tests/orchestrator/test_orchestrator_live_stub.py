@@ -132,6 +132,8 @@ class TestHappyPath:
         detail = live.mission_detail(mission.mission_id)
         assert detail["changes"][0]["status"] == "integrated"
         assert all(check["passed"] for check in mission.result["checks"])
+        # These are real sessions of the OpenCode runtime, not a fake.
+        assert {row["runtime"] for row in detail["sessions"]} == {"opencode"}
         events = {row["event_type"] for row in detail["audit"]}
         assert {
             "workspace_created",
@@ -180,11 +182,9 @@ class TestHappyPath:
         assert mission.state == "accepted", mission.blocked_reason
         assert project.read("notes.txt") == "notes\n"
         assert project.is_clean() is True
-        replies = [
-            row.content
-            for row in live.store.list_messages(conversation["conversation_id"])
-            if row.role == "assistant"
-        ]
+        messages = live.store.list_messages(conversation["conversation_id"])
+        assert [row.state for row in messages if row.role == "user"] == ["completed"]
+        replies = [row.content for row in messages if row.role == "assistant"]
         assert replies and "mission" in replies[-1].lower()
         assert [call.role for call in stub.calls] == [
             "supervisor",
@@ -211,6 +211,11 @@ class TestConflictRevision:
             mission_id = str(state["mission_id"])
             change = live.store.list_changes(mission_id=mission_id, limit=5)[0]
             record = live.cim.get(change.change_id)
+            # The change really did conflict, and nothing was integrated yet.
+            assert any(step.get("to") == "conflicted" for step in record.history)
+            assert record.conflict.detail
+            assert record.status.value in {"conflicted", "revision_requested"}
+            assert live.cim.repository.head(record.project_id) == state["head_moved"]
             identical = record.proposal.to_dict()
             # A stale base is refused first, so build the same patch on the
             # new head: only the patch-equality rule can refuse it now.
@@ -269,6 +274,20 @@ class TestConflictRevision:
             if row["event_type"] == "change_conflicted"
         ]
         assert conflicted and "conflict.txt" in conflicted[0]["message"]
+
+
+class TestStubServer:
+    def test_two_stubs_bind_distinct_ephemeral_ports(self) -> None:
+        first = StubOpenCode()
+        second = StubOpenCode()
+        try:
+            first_port = int(first.url.rsplit(":", 1)[1])
+            second_port = int(second.url.rsplit(":", 1)[1])
+            assert first_port > 0 and second_port > 0
+            assert first_port != second_port
+        finally:
+            first.stop()
+            second.stop()
 
 
 class TestAdapterContract:

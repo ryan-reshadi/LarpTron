@@ -213,11 +213,13 @@ ultron mission say <conversation-id> "add a greeting file"
 `tests/orchestrator/stub_opencode.py` is a local HTTP server that speaks the
 documented routes (`/global/health`, `POST /session`,
 `POST /session/{id}/message`, `POST /session/{id}/abort`). The tests script it
-per role and run the **real** `OpenCodeRuntime` against it over TCP. That path
-covers a mission reaching `accepted` with the file on the canonical branch, the
-`say` conversation path, a forced conflict that is revised and accepted on the
-second attempt, the refusal of an identical patch, and the error cases (HTTP
-500, missing reply).
+per role and run the **real** `OpenCodeRuntime` against it over TCP. The stub
+binds an ephemeral port (`127.0.0.1:0`), so repeated runs and parallel runs
+cannot collide; a test checks two stubs get different ports. That path covers a
+mission reaching `accepted` with the file on the canonical branch, the `say`
+conversation path, a forced conflict that is revised and accepted on the second
+attempt, the refusal of an identical patch, and the error cases (HTTP 500,
+missing reply). It has run three times back to back with the same result.
 
 ## Limits, stated plainly
 
