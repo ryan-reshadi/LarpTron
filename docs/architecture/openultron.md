@@ -176,6 +176,8 @@ Environment variables (see `configs/ultron/examples/orchestrator.env.example`):
 | `ULTRON_OPENCODE_START_SERVER` | `0` | Start `opencode serve` inside each workspace |
 | `ULTRON_PROJECT_ROOT` | cwd | Projects must live under this directory |
 | `ULTRON_PROJECT_CHECKS` | empty | Semicolon-separated check commands (fallback: `~/.openjarvis/orchestrator-checks.json`) |
+| `ULTRON_CHECK_TIMEOUT` | `900` | Seconds a single check may run before its process tree is stopped |
+| `ULTRON_CHECK_ENV_PASSTHROUGH` | empty | Comma-separated variable names a check may see; secret-like names are refused |
 | `ULTRON_ALLOW_UNVERIFIED_CHECKS` | `0` | Allow integration with no checks (not recommended) |
 | `ULTRON_REQUIRE_REVIEW` | `1` | Require a reviewer verdict for acceptance |
 | `ULTRON_CIM_PRE_REVIEW` | `0` | Also gate CIM integration on a review |
@@ -263,9 +265,21 @@ the requirements for reaching it from a phone without exposing the machine.
   integration), but it cannot confine an arbitrary shell command the model
   chooses to run. Configure OpenCode's permissions and use a dedicated account
   for live missions. This is the largest remaining security gap.
-* Check commands run with a shell in the staging tree, because a check is a
-  human-configured command line. They inherit the environment; do not put
-  secrets in the environment of the server process.
+* **Checks run confined.** A check command runs in the staging tree, with a
+  minimal allowlisted environment — platform essentials (search path, temporary
+  directory, home), every `ULTRON_*` value and the names listed in
+  `ULTRON_CHECK_ENV_PASSTHROUGH` — never a copy of the server's environment. A
+  name that looks like a credential (`KEY`, `TOKEN`, `SECRET`, `PASSWORD`,
+  `CREDENTIAL`) is never passed, even when listed. The working directory is the
+  staging worktree, so a relative path reaches the staged copy and not the
+  source checkout. `ULTRON_CHECK_TIMEOUT` (default 900 s) bounds each check; a
+  timeout stops the check's whole process tree, fails the change with
+  `required checks failed: <command> (timed out after N s)`, and the staging
+  tree is removed in the same way as any other failed check.
+* A check is still a shell command line by design. Confinement here is the
+  environment, the working directory and the timeout — not an OS sandbox.
+  A check can still read any absolute path the account can read; the
+  implementer model has the same property (see D-018).
 * Provider, editor and voice integrations are out of scope for a mission run;
   the API and CLI are the surface.
 * The `fake` runtime exists for tests only and is never selected implicitly.

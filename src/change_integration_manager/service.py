@@ -478,8 +478,12 @@ class ChangeIntegrationManager:
             record.validation["checks"] = [item.to_dict() for item in evidence]
             failed = [item for item in evidence if item.passed is False]
             if failed:
-                names = "; ".join(item.command for item in failed[:3])
-                return self._fail(record, f"required checks failed: {names}")
+                # The summary carries "exit N" or "timed out after N s", so a
+                # timeout is never reported as a generic test failure.
+                details = "; ".join(
+                    f"{item.command} ({item.summary})" for item in failed[:3]
+                )
+                return self._fail(record, f"required checks failed: {details}")
             if (
                 self.require_checks
                 and not evidence

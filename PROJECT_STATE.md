@@ -33,6 +33,10 @@ milestones are committed and unchanged.
 | Deterministic core: proposal schema, state machines, versioned tasks, stale-version refusal | `tests/orchestrator/test_orchestrator_core.py` |
 | Project scope: an ancestor of the allowed root, `..` traversal, symlinks and protected directories are refused | `test_orchestrator_security.py::TestProjectScope` |
 | Command guard: exact configured check only, dangerous shell forms refused | `test_orchestrator_security.py::TestCommandGuard` |
+| Checks run with a minimal environment: a server secret is absent from the child's environment and output; allowlisted, `ULTRON_*` and passthrough names are visible | `tests/cim/test_cim_check_isolation.py::TestCheckEnvironment`, `TestEnvironmentBuilder` |
+| A check runs in the staging tree; a relative path cannot reach the source checkout | `TestCheckWorkingDirectory` |
+| A hanging check is stopped (whole process tree) and fails the change with `timed out after N s`; canonical head/files unchanged; staging removed | `TestCheckTimeout` |
+| Passthrough and timeout settings reach the CIM from the orchestrator configuration | `test_orchestrator_security.py::TestCheckConfinement` |
 | Approval binds to a scope digest; after approval the goal, plan and criteria cannot change; mission updates are version-checked | `TestApprovalBinding` |
 | Patch contract: traversal, absolute paths, secret files and `.git` are refused before integration | `TestPatchBoundary`, `tests/cim/test_cim_contracts.py` |
 | Restart after integration resumes review and accepts without integrating twice | `test_orchestrator_recovery.py::test_a_crash_after_integration_resumes_review_and_accepts` |
@@ -50,8 +54,8 @@ milestones are committed and unchanged.
 | Speech, permission tiers, durable checkpoints | `test_orchestrator_speech_permissions.py` |
 | HTTP surface, CLI and the local web page | `test_orchestrator_api.py` |
 
-Last full run of the new suites: **236 passed, 1 skipped** (`tests/orchestrator`
-169 collected, 1 skipped for symlink privilege; `tests/cim` 68). `ruff check` is
+Last full run of the new suites: **250 passed, 1 skipped** (`tests/orchestrator`
+172 collected, 1 skipped for symlink privilege; `tests/cim` 79). `ruff check` is
 clean on both packages, the new server module and both test trees.
 
 ## End-to-end state
@@ -92,7 +96,10 @@ integration if it was submitted, a revision if the change needs one.
   project path, the worktree and the route into the project, but the model's own
   tool calls run with the user's account. Run OpenCode with its own permission
   settings or a dedicated account before a live mission. See D-018.
-- Checks run with `shell=True` in the staging tree, as configured by the human.
+- Checks run as a shell command by design, in the staging tree, with a minimal
+  allowlisted environment and a bounded timeout. They can still read any
+  absolute path the account can read; there is no OS sandbox around a check
+  (same boundary as D-018).
 - The speech surface accepts transcripts; microphone capture is not part of this
   milestone. No TTS engine is bundled.
 - The web page (`/ui`) is local only and has no login. Do not bind the server to

@@ -572,3 +572,45 @@ page and its security headers. The phone plan is in
 
 **Revisit when:** remote access is approved; add authentication before binding
 to anything but loopback.
+
+---
+
+## D-020 A check gets a minimal environment, the staging tree and a bound
+
+**Date:** 2026-12-14
+**Status:** accepted
+
+**Context:** A check is a command line the operator configured, but the code it
+runs is project code, often just written by the implementer. It inherited the
+whole server environment, so an API key or a model token in that environment was
+readable from the check. `subprocess.run(timeout=...)` also killed only the
+shell: a sleeping grandchild kept the pipe open, and a one-second timeout could
+run for a minute.
+
+**Chosen approach:** `change_integration_manager/check_env.py` builds the
+environment from a platform allowlist (`PATH`, `SYSTEMROOT`, `TEMP`, `HOME` and
+the like), every `ULTRON_*` name and an explicit passthrough list. A name that
+contains `KEY`, `TOKEN`, `SECRET`, `PASSWORD` or `CREDENTIAL` as a whole segment
+is never copied, even when listed; a check that needs a credential must read a
+file. Checks already ran with `cwd=staging`; a test now proves a relative path
+reaches the staged copy and not the source checkout. The check runs in its own
+process group, and a timeout stops the whole tree with `taskkill /T` or
+`killpg`, then reports `timed out after N s` in the change reason.
+
+**Why:** The operator controls the command; the environment and lifetime are the
+part the orchestrator can actually guarantee. Both are enforced at the one
+place a check starts.
+
+**Rejected alternatives:** Copying the environment and filtering secrets
+(allowlist is smaller and auditable); trusting the check to behave (it runs
+fresh project code); `subprocess.run(timeout=...)` alone (leaves children).
+
+**Evidence:** `tests/cim/test_cim_check_isolation.py` proves a secret value in
+the parent is absent from the check's environment and output, an allowlisted and
+a passthrough name are visible, a secret-named passthrough is refused, the cwd
+is the staging tree, the source checkout is not reachable relatively, and a
+sleeping check fails with a timeout reason while the canonical head, files and
+tree stay unchanged and the staging directory is empty.
+
+**Revisit when:** checks need a network policy or an OS sandbox; that is a larger
+change than this record.

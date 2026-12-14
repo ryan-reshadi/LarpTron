@@ -7,7 +7,9 @@ integrated change inside its project.
 
 from __future__ import annotations
 
+import json
 import os
+import sys
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -16,7 +18,9 @@ import pytest
 from change_integration_manager import ChangeProposal
 from change_integration_manager import InvalidProposal as CimInvalidProposal
 from tests.orchestrator.conftest import Harness, Project
+from ultron.orchestrator import Orchestrator, OrchestratorConfig
 from ultron.orchestrator.actions import ProposalApplier
+from ultron.orchestrator.config import ConfigError
 from ultron.orchestrator.models import (
     MissionState,
     OrchestratorError,
@@ -229,6 +233,69 @@ class TestApprovalBinding:
         assert mission.state == MissionState.REJECTED.value
         with pytest.raises(OrchestratorError):
             harness.orchestrator.approve(mission_id)
+
+
+class TestCheckConfinement:
+    def test_the_passthrough_and_timeout_reach_the_check_runner(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        project = Project(tmp_path / "project")
+        config = OrchestratorConfig(
+            db_path=str(tmp_path / "orchestrator.db"),
+            workspace_root=str(tmp_path / "workspaces"),
+            project_root=str(tmp_path),
+            runtime="none",
+            check_timeout=12.0,
+            check_env_passthrough=("CIM_TEST_BUILD_FLAG",),
+        )
+        config.validate()
+        orchestrator = Orchestrator(config)
+        try:
+            assert orchestrator.projects.check_timeout == 12.0
+            assert orchestrator.projects.check_env_passthrough == (
+                "CIM_TEST_BUILD_FLAG",
+            )
+            monkeypatch.setenv("CIM_TEST_BUILD_FLAG", "on")
+            monkeypatch.setenv("CIM_TEST_SECRET_TOKEN", "must-not-leak-9")
+            key = orchestrator.projects.register(str(project.path))
+            staging = orchestrator.cim.repository.create_staging(key, project.head())
+            try:
+                code = (
+                    "import os,json;"
+                    "print(json.dumps({"
+                    "'flag':os.environ.get('CIM_TEST_BUILD_FLAG'),"
+                    "'secret':os.environ.get('CIM_TEST_SECRET_TOKEN')}))"
+                )
+                evidence = orchestrator.cim.repository.run_checks(
+                    staging, [f'"{sys.executable}" -c "{code}"']
+                )
+            finally:
+                orchestrator.cim.repository.remove_staging(staging)
+            body = json.loads(evidence[0].output.strip().splitlines()[-1])
+            assert body == {"flag": "on", "secret": None}
+        finally:
+            cim_store = getattr(orchestrator.cim, "store", None)
+            if cim_store is not None:
+                cim_store.close()
+            orchestrator.store.close()
+
+    def test_a_bad_passthrough_name_is_refused(self, tmp_path: Path) -> None:
+        config = OrchestratorConfig(
+            db_path=str(tmp_path / "bad.db"),
+            workspace_root=str(tmp_path / "ws"),
+            check_env_passthrough=("BAD NAME",),
+        )
+        with pytest.raises(ConfigError):
+            config.validate()
+
+    def test_a_timeout_outside_the_range_is_refused(self, tmp_path: Path) -> None:
+        config = OrchestratorConfig(
+            db_path=str(tmp_path / "bad2.db"),
+            workspace_root=str(tmp_path / "ws"),
+            check_timeout=0.0,
+        )
+        with pytest.raises(ConfigError):
+            config.validate()
 
 
 class TestPatchBoundary:

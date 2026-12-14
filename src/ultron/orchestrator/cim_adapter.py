@@ -40,8 +40,17 @@ def project_key(path: str) -> str:
 class ProjectRepositories:
     """Maps CIM project ids to paths and builds a repository per call."""
 
-    def __init__(self, staging_root: str = "") -> None:
+    def __init__(
+        self,
+        staging_root: str = "",
+        *,
+        check_timeout: float = 900.0,
+        check_env_passthrough: tuple[str, ...] = (),
+    ) -> None:
         self.staging_root = staging_root
+        # Applied to every check the CIM runs for this process.
+        self.check_timeout = float(check_timeout)
+        self.check_env_passthrough = tuple(check_env_passthrough)
         self._paths: dict[str, str] = {}
         self._lock = threading.RLock()
 
@@ -74,6 +83,8 @@ class DynamicRepository:
         return GitRepository(
             roots={project_id: self.projects.path_of(project_id)},
             staging_root=self.projects.staging_root,
+            check_timeout=self.projects.check_timeout,
+            check_env_passthrough=self.projects.check_env_passthrough,
         )
 
     def head(self, project_id: str) -> str:
@@ -110,7 +121,11 @@ class DynamicRepository:
         return self._repo(project_id).revert(project_id, revision, message)
 
     def run_checks(self, staging_path: str, commands: list[str]) -> list[TestEvidence]:
-        repo = GitRepository(staging_root=self.projects.staging_root)
+        repo = GitRepository(
+            staging_root=self.projects.staging_root,
+            check_timeout=self.projects.check_timeout,
+            check_env_passthrough=self.projects.check_env_passthrough,
+        )
         return repo.run_checks(staging_path, commands)
 
 
@@ -237,6 +252,10 @@ def build_cim(
 ) -> ChangeIntegrationManager:
     cim_db = str(Path(config.db_path).with_name("cim.db"))
     persistence = SqliteChangeStore(cim_db)
+    projects.check_timeout = float(getattr(config, "check_timeout", 900.0) or 900.0)
+    projects.check_env_passthrough = tuple(
+        getattr(config, "check_env_passthrough", ()) or ()
+    )
     # The scheduler reviews the integrated diff. The CIM gate is optional so a
     # change is not reviewed twice by default.
     pre_review = reviewer if getattr(config, "cim_pre_review", False) else None

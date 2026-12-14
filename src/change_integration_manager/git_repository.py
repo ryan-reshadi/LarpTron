@@ -11,16 +11,47 @@ from __future__ import annotations
 import os
 import re
 import shutil
+import signal
 import subprocess
 import tempfile
 import time
 from pathlib import Path
 from typing import Mapping, Sequence
 
+from change_integration_manager.check_env import build_check_environment
 from change_integration_manager.contracts import PatchOutcome, TestEvidence
 
 CONFLICT_MARKERS = ("CONFLICT", "patch does not apply", "does not exist in index")
 _SHA = re.compile(r"^[0-9a-f]{7,64}$")
+
+
+def _kill_process_tree(process: subprocess.Popen) -> None:
+    """Stop a check and every process it started.
+
+    ``subprocess.run(timeout=...)`` kills only the shell. The check's own child
+    (a test runner, a compiler) keeps the pipe open and the call waits for it,
+    so a one-second timeout can run for a minute. The shell is started in its
+    own group and the whole tree is stopped here.
+    """
+    if process.poll() is not None:
+        return
+    try:
+        if os.name == "nt":
+            subprocess.run(  # noqa: S603 - constant argv, no shell
+                ["taskkill", "/F", "/T", "/PID", str(process.pid)],
+                capture_output=True,
+                check=False,
+            )
+        else:
+            os.killpg(os.getpgid(process.pid), signal.SIGKILL)
+    except (OSError, ProcessLookupError):
+        process.kill()
+
+
+def _group_flags() -> dict[str, object]:
+    if os.name == "nt":
+        return {"creationflags": subprocess.CREATE_NEW_PROCESS_GROUP}
+    return {"start_new_session": True}
 
 
 class RepositoryError(RuntimeError):
@@ -39,6 +70,8 @@ class GitRepository:
         author_name: str = "OpenUltron CIM",
         author_email: str = "cim@openultron.local",
         timeout: float = 300.0,
+        check_timeout: float = 900.0,
+        check_env_passthrough: Sequence[str] = (),
     ) -> None:
         self.roots = dict(roots or {})
         self.git = git
@@ -46,6 +79,8 @@ class GitRepository:
         self.author_name = author_name
         self.author_email = author_email
         self.timeout = timeout
+        self.check_timeout = max(0.1, float(check_timeout))
+        self.check_env_passthrough = tuple(str(item) for item in check_env_passthrough)
 
     # -- helpers --------------------------------------------------------
     def project_root(self, project_id: str) -> str:
@@ -281,29 +316,47 @@ class GitRepository:
         staging_path: str,
         commands: Sequence[str],
         *,
-        timeout: float = 900.0,
+        timeout: float | None = None,
     ) -> list[TestEvidence]:
-        """Run configured checks with a shell, one at a time."""
+        """Run configured checks with a shell, one at a time.
+
+        Each check runs in the staging tree, with the minimal allowlisted
+        environment from ``check_env`` and a bounded timeout. A check can read
+        the staging tree; it cannot see the server's credentials or reach the
+        canonical checkout through a relative path.
+        """
+        limit = self.check_timeout if timeout is None else max(0.1, float(timeout))
+        environment = build_check_environment(
+            passthrough=self.check_env_passthrough
+        )
         evidence: list[TestEvidence] = []
         for command in commands:
             started = time.monotonic()
+            process = subprocess.Popen(  # noqa: S602 - configured project checks
+                command,
+                cwd=staging_path,
+                shell=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                env=environment,
+                **_group_flags(),
+            )
             try:
-                completed = subprocess.run(  # noqa: S602 - configured project checks
-                    command,
-                    cwd=staging_path,
-                    shell=True,
-                    capture_output=True,
-                    text=True,
-                    timeout=timeout,
-                    check=False,
-                )
-                passed = completed.returncode == 0
-                output = (completed.stdout or "") + (completed.stderr or "")
-                summary = f"exit {completed.returncode}"
+                stdout, stderr = process.communicate(timeout=limit)
+                returncode = process.returncode
+                passed = returncode == 0
+                output = (stdout or "") + (stderr or "")
+                summary = f"exit {returncode}"
             except subprocess.TimeoutExpired:
+                _kill_process_tree(process)
+                try:
+                    stdout, stderr = process.communicate(timeout=5)
+                except subprocess.TimeoutExpired:  # pragma: no cover - last resort
+                    stdout, stderr = "", ""
                 passed = False
-                output = ""
-                summary = f"timed out after {timeout:.0f} s"
+                output = (stdout or "") + (stderr or "")
+                summary = f"timed out after {limit:.1f} s"
             evidence.append(
                 TestEvidence(
                     command=command,

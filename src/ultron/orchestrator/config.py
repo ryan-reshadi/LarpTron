@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Mapping
@@ -108,6 +109,9 @@ class OrchestratorConfig:
     lane_concurrency: dict[str, int] = field(default_factory=dict)
     lane_poll_seconds: float = 0.25
     project_checks: list[str] = field(default_factory=list)
+    # Checks run in a confined environment. These two settings control it.
+    check_timeout: float = 900.0
+    check_env_passthrough: tuple[str, ...] = ()
     approval_required_risk: str = "high"
     telemetry: bool = False
 
@@ -158,6 +162,12 @@ class OrchestratorConfig:
             lane_poll_seconds=_float(env, "ULTRON_LANE_POLL", 0.25, 0.01, 60.0),
             project_checks=projects_checks_from_env(env)
             or load_checks_file(str(home / "orchestrator-checks.json")),
+            check_timeout=_float(env, "ULTRON_CHECK_TIMEOUT", 900.0, 1.0, 86400.0),
+            check_env_passthrough=tuple(
+                part.strip()
+                for part in (env.get("ULTRON_CHECK_ENV_PASSTHROUGH") or "").split(",")
+                if part.strip()
+            ),
         )
         overrides = env.get("ULTRON_LANE_CONCURRENCY")
         if overrides:
@@ -205,6 +215,16 @@ class OrchestratorConfig:
                 raise ConfigError(
                     f"lane {lane.value} needs a concurrency of at least 1"
                 )
+        if not 1.0 <= float(self.check_timeout) <= 86400.0:
+            raise ConfigError(
+                "ULTRON_CHECK_TIMEOUT must be between 1 and 86400 seconds"
+            )
+        for name in self.check_env_passthrough:
+            if not re.match(r"^[A-Za-z_][A-Za-z0-9_]*$", name):
+                raise ConfigError(
+                    "ULTRON_CHECK_ENV_PASSTHROUGH must list plain variable names, "
+                    f"not {name!r}"
+                )
 
     def payments_blocked(self) -> bool:
         return not self.paid_inference_authorized
@@ -224,6 +244,8 @@ class OrchestratorConfig:
             "max_conflict_revisions": self.max_conflict_revisions,
             "lane_concurrency": dict(self.lane_concurrency),
             "project_checks": list(self.project_checks),
+            "check_timeout": self.check_timeout,
+            "check_env_passthrough": list(self.check_env_passthrough),
             "models_path": self.models_path,
             "checks_path": self.checks_path,
         }
