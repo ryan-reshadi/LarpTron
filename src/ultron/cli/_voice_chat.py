@@ -23,7 +23,7 @@ _MIN_SPEECH_CHUNK_CHARS = 20
 
 # Only local backends are warmed up with a real synthesis: for API backends
 # it would be a billed request the user never asked for.
-_LOCAL_TTS_BACKENDS = frozenset({"kokoro"})
+_LOCAL_TTS_BACKENDS = frozenset({"piper", "kokoro"})
 
 # Backend selection is shared with the API server and lives in
 # ultron.speech._tts_discovery. Importing that at module level would pull
@@ -140,6 +140,15 @@ class VoiceSession:
         """Return a cached healthy TTS backend, falling through once per key."""
         with self._tts_lock:
             if self._tts_backend is not None:
+                from ultron.speech.cloud_policy import (
+                    CLOUD_BACKENDS,
+                    CloudTTSDisabled,
+                    cloud_tts_enabled,
+                )
+
+                active = getattr(self._tts_backend, "backend_id", "")
+                if active in CLOUD_BACKENDS and not cloud_tts_enabled():
+                    raise CloudTTSDisabled(active)
                 return self._tts_backend
 
             from ultron.speech._tts_discovery import get_tts_backend
@@ -270,7 +279,23 @@ def speak(text: str, console: Any, session: VoiceSession | None = None) -> None:
         return
 
     chunks = _split_for_speech(text)
-    while (backend := active_session.get_tts_backend()) is not None:
+    from ultron.speech.cloud_policy import CloudTTSDisabled
+
+    while True:
+        try:
+            backend = active_session.get_tts_backend()
+        except CloudTTSDisabled as exc:
+            # A configured cloud backend without the opt-in is a configuration
+            # error, not a reason to silently use another provider.
+            console.print(f"[red]{_terminal_safe_text(exc)}[/red]")
+            return
+        except Exception as exc:
+            console.print(
+                f"[red]Voice setup failed: {_terminal_safe_text(exc)}[/red]"
+            )
+            return
+        if backend is None:
+            break
         try:
             synth_kwargs = active_session.synth_kwargs_for(backend, console)
             # Only the first chunk decides whether this backend works; once it
@@ -290,8 +315,9 @@ def speak(text: str, console: Any, session: VoiceSession | None = None) -> None:
         return
 
     console.print(
-        "[dim yellow]No TTS backend available — install kokoro: "
-        "pip install kokoro[/dim yellow]"
+        "[dim yellow]No local TTS backend available — install Piper and a voice: "
+        "uv sync --extra voice-piper, then download a model. Set "
+        "ULTRON_ALLOW_CLOUD_TTS=1 to allow a configured cloud voice.[/dim yellow]"
     )
 
 

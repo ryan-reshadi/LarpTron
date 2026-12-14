@@ -12,7 +12,10 @@ from ultron.speech.tts import TTSResult
 def test_tts_tool_registered():
     from ultron.tools.text_to_speech import TextToSpeechTool
 
-    ToolRegistry.register_value("text_to_speech", TextToSpeechTool)
+    # The decorator already registers on import; a second registration is an
+    # error.  This also keeps the test independent of registry-clear ordering.
+    if not ToolRegistry.contains("text_to_speech"):
+        ToolRegistry.register_value("text_to_speech", TextToSpeechTool)
     assert ToolRegistry.contains("text_to_speech")
 
 
@@ -46,6 +49,26 @@ def test_tts_tool_execute(tmp_path):
     assert saved.suffix == ".mp3"
     assert saved.exists()
     assert saved.read_bytes() == b"fake-audio-data"
+
+
+def test_tts_tool_defaults_to_local_piper(tmp_path):
+    from ultron.tools.text_to_speech import TextToSpeechTool
+
+    tool = TextToSpeechTool()
+    registry, backend = _mock_backend(fmt="wav")
+
+    with (
+        patch("ultron.tools.text_to_speech.TTSRegistry", registry),
+        patch(
+            "ultron.core.config.load_config",
+            side_effect=RuntimeError("no config"),
+        ),
+    ):
+        result = tool.execute(text="hello", output_dir=str(tmp_path))
+
+    assert result.success is True
+    assert backend.synthesize.called
+    registry.get.assert_called_once_with("piper")
 
 
 def test_tts_tool_empty_text():

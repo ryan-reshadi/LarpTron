@@ -194,6 +194,19 @@ def _unresolved_tts_app():
     return app
 
 
+def _local_default_tts_app(config=None):
+    from fastapi import FastAPI
+
+    from ultron.server.api_routes import speech_router
+
+    app = FastAPI()
+    app.include_router(speech_router)
+    app.state.config = config or SimpleNamespace(
+        speech=SimpleNamespace(tts_backend="piper", voice_id="", voice_speed=1.0)
+    )
+    return app
+
+
 def test_synthesize_returns_wav(mock_tts_backend):
     client = _tts_app(mock_tts_backend)
 
@@ -365,6 +378,91 @@ def test_invalid_synthesis_does_not_load_tts_backend():
 
     assert response.status_code == 400
     discover.assert_not_called()
+
+
+def test_default_tts_resolution_is_local_piper(monkeypatch, mock_tts_backend):
+    monkeypatch.delenv("ULTRON_ALLOW_CLOUD_TTS", raising=False)
+    mock_tts_backend.backend_id = "piper"
+    app = _local_default_tts_app()
+
+    with patch(
+        "ultron.speech._tts_discovery.get_tts_backend",
+        return_value=mock_tts_backend,
+    ) as discover:
+        data = TestClient(app).get("/v1/speech/tts/health").json()
+
+    discover.assert_called_once_with("piper")
+    assert data["available"] is True
+    assert data["backend"] == "piper"
+    assert data["cloud_allowed"] is False
+
+
+def test_cloud_without_opt_in_fails_with_a_clear_error(monkeypatch):
+    monkeypatch.delenv("ULTRON_ALLOW_CLOUD_TTS", raising=False)
+    app = _local_default_tts_app(
+        SimpleNamespace(
+            speech=SimpleNamespace(
+                tts_backend="openai_tts", voice_id="", voice_speed=1.0
+            )
+        )
+    )
+    client = TestClient(app)
+
+    response = client.post("/v1/speech/synthesize", json={"text": "Hallo"})
+    health = client.get("/v1/speech/tts/health").json()
+
+    assert response.status_code == 400
+    assert "ULTRON_ALLOW_CLOUD_TTS" in response.json()["detail"]
+    assert health["available"] is False
+    assert health["cloud_allowed"] is False
+    assert "ULTRON_ALLOW_CLOUD_TTS" in health["reason"]
+
+
+def test_cloud_opt_in_is_reported_in_health(monkeypatch, mock_tts_backend):
+    monkeypatch.setenv("ULTRON_ALLOW_CLOUD_TTS", "1")
+    mock_tts_backend.backend_id = "openai_tts"
+    app = _local_default_tts_app(
+        SimpleNamespace(
+            speech=SimpleNamespace(
+                tts_backend="openai_tts", voice_id="", voice_speed=1.0
+            )
+        )
+    )
+
+    with patch(
+        "ultron.speech._tts_discovery.get_tts_backend",
+        return_value=mock_tts_backend,
+    ):
+        data = TestClient(app).get("/v1/speech/tts/health").json()
+
+    assert data["available"] is True
+    assert data["backend"] == "openai_tts"
+    assert data["cloud_allowed"] is True
+    assert data["cloud"] is True
+
+
+def test_cached_cloud_backend_is_refused_after_opt_in_is_removed(
+    monkeypatch, mock_tts_backend
+):
+    monkeypatch.delenv("ULTRON_ALLOW_CLOUD_TTS", raising=False)
+    mock_tts_backend.backend_id = "openai_tts"
+    client = _tts_app(mock_tts_backend)
+
+    response = client.post("/v1/speech/synthesize", json={"text": "Hallo"})
+
+    assert response.status_code == 400
+    assert "ULTRON_ALLOW_CLOUD_TTS" in response.json()["detail"]
+    mock_tts_backend.synthesize.assert_not_called()
+
+
+def test_synthesize_reports_local_backend_header(mock_tts_backend):
+    mock_tts_backend.backend_id = "piper"
+    client = _tts_app(mock_tts_backend)
+
+    response = client.post("/v1/speech/synthesize", json={"text": "Hallo"})
+
+    assert response.status_code == 200
+    assert response.headers["x-voice-backend"] == "piper"
 
 
 def test_voice_id_not_reused_across_backends(mock_tts_backend):

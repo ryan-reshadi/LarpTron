@@ -10,6 +10,7 @@ from typing import Any
 
 from ultron.core.registry import ToolRegistry, TTSRegistry
 from ultron.core.types import ToolResult
+from ultron.speech.cloud_policy import CloudTTSDisabled
 from ultron.tools._stubs import BaseTool, ToolSpec
 
 
@@ -42,7 +43,8 @@ class TextToSpeechTool(BaseTool):
                     "backend": {
                         "type": "string",
                         "description": (
-                            "TTS backend (cartesia, elevenlabs, kokoro, openai_tts)."
+                            "TTS backend (piper, kokoro, cartesia, elevenlabs, "
+                            "openai_tts). Cloud backends need ULTRON_ALLOW_CLOUD_TTS=1."
                         ),
                     },
                     "output_dir": {
@@ -78,7 +80,7 @@ class TextToSpeechTool(BaseTool):
                     voice_id = getattr(speech, "voice_id", "") or ""
             except Exception:
                 pass
-        backend_key = backend_key or "cartesia"
+        backend_key = backend_key or "piper"
         _ALIASES = {"openai": "openai_tts"}
         backend_key = _ALIASES.get(backend_key, backend_key)
         output_dir = params.get("output_dir", "")
@@ -115,7 +117,14 @@ class TextToSpeechTool(BaseTool):
             synth_kwargs["voice_id"] = voice_id
         if speed is not None:
             synth_kwargs["speed"] = speed
-        result = backend.synthesize(text, **synth_kwargs)
+        try:
+            result = backend.synthesize(text, **synth_kwargs)
+        except CloudTTSDisabled as exc:
+            return ToolResult(
+                tool_name="text_to_speech",
+                content=str(exc),
+                success=False,
+            )
 
         # Save to file
         if output_dir:

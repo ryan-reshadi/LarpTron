@@ -54,7 +54,7 @@ class MorningDigestAgent(ToolUsingAgent):
         self._timezone = kwargs.pop("timezone", "America/Los_Angeles")
         self._voice_id = kwargs.pop("voice_id", "")
         self._voice_speed = kwargs.pop("voice_speed", 1.0)
-        self._tts_backend = kwargs.pop("tts_backend", "cartesia")
+        self._tts_backend = kwargs.pop("tts_backend", "piper")
         self._digest_store_path = kwargs.pop("digest_store_path", "")
         self._honorific = kwargs.pop("honorific", "sir")
         super().__init__(*args, **kwargs)
@@ -213,6 +213,7 @@ class MorningDigestAgent(ToolUsingAgent):
         audio_path = (
             tts_result.metadata.get("audio_path", "") if tts_result.success else ""
         )
+        audio_error = "" if tts_result.success else tts_result.content
 
         # Step 4: Store the artifact
         artifact = DigestArtifact(
@@ -225,6 +226,7 @@ class MorningDigestAgent(ToolUsingAgent):
             voice_used=self._voice_id,
             quality_score=quality_score,
             evaluator_feedback=evaluator_feedback,
+            audio_error=audio_error,
         )
 
         store = DigestStore(db_path=self._digest_store_path)
@@ -239,5 +241,6 @@ class MorningDigestAgent(ToolUsingAgent):
             metadata={
                 "audio_path": audio_path,
                 "sources_used": sources,
+                **({"audio_error": audio_error} if audio_error else {}),
             },
         )

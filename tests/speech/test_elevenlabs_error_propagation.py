@@ -17,6 +17,12 @@ from ultron.speech.elevenlabs_tts import ElevenLabsTTSBackend
 _KEY = "sk_review_" + "credential_sentinel_" * 3
 
 
+@pytest.fixture(autouse=True)
+def _allow_cloud_tts(monkeypatch):
+    """These are explicit cloud-backend tests, so opt in for each one."""
+    monkeypatch.setenv("ULTRON_ALLOW_CLOUD_TTS", "1")
+
+
 @pytest.mark.parametrize("error_type", [httpx.LocalProtocolError, httpx.ReadTimeout])
 def test_tool_events_and_persisted_trace_keep_credentials_private(
     monkeypatch, tmp_path, caplog, error_type

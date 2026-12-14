@@ -124,6 +124,32 @@ def test_digest_playback_requires_audio_file_and_audio_enabled(
         ultron.assert_not_called()
 
 
+def test_digest_fresh_reports_the_specific_tts_error(tmp_path, monkeypatch):
+    from ultron.cli import cli
+
+    db_path = str(tmp_path / "digest.db")
+    with closing(DigestStore(db_path=db_path)) as store:
+        store.save(
+            DigestArtifact(
+                text="Digest text",
+                audio_path=Path(""),
+                sections={},
+                sources_used=[],
+                generated_at=datetime.now(timezone.utc),
+                model_used="test",
+                voice_used="",
+                audio_error="Cloud TTS is disabled. Set ULTRON_ALLOW_CLOUD_TTS=1.",
+            )
+        )
+
+    monkeypatch.setattr("ultron.sdk.Ultron", MagicMock())
+
+    result = CliRunner().invoke(cli, ["digest", "--fresh", "--db-path", db_path])
+
+    assert result.exit_code == 0, result.output
+    assert "ULTRON_ALLOW_CLOUD_TTS" in result.output
+
+
 def test_play_audio_falls_back_without_an_external_player(monkeypatch):
     from ultron.cli import digest_cmd
 

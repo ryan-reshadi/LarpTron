@@ -4,7 +4,7 @@
 # Requirements:
 #   - Ollama installed (https://ollama.com)
 #   - ollama pull qwen3.5:9b
-#   - Cartesia API key (https://play.cartesia.ai) or OpenAI API key
+#   - A local Piper voice (no API key)
 
 [engine]
 default = "ollama"
@@ -28,9 +28,9 @@ schedule = "0 7 * * *"             # 7 AM daily
 timezone = "America/Los_Angeles"   # Change to your timezone
 persona = "ultron"
 honorific = "sir"                  # "sir", "ma'am", "boss", or any custom
-tts_backend = "cartesia"           # "cartesia" or "openai"
-voice_id = "c8f7835e-28a3-4f0c-80d7-c1302ac62aae"  # Alistair (British male)
-voice_speed = 1.2                  # 1.0 = normal, 1.2 = 20% faster
+tts_backend = "piper"              # local; cloud needs ULTRON_ALLOW_CLOUD_TTS=1
+voice_id = ""                      # empty = installed Piper default
+voice_speed = 1.0                  # 1.0 = normal, 1.2 = 20% faster
 
 # Sections in order of priority (remove any you don't want):
 sections = ["health", "messages", "calendar", "world"]

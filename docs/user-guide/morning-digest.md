@@ -36,9 +36,10 @@ schedule = "0 6 * * *"          # 6 AM daily (cron syntax)
 timezone = "America/Los_Angeles"
 persona = "ultron"
 honorific = "sir"               # or "ma'am", "boss", etc.
-tts_backend = "cartesia"        # or "openai"
-voice_id = "c8f7835e-28a3-4f0c-80d7-c1302ac62aae"  # Alistair (British male)
-voice_speed = 1.2
+tts_backend = "piper"           # local Piper; no key
+# Cloud TTS also needs ULTRON_ALLOW_CLOUD_TTS=1 before the process starts.
+voice_id = ""                   # empty = installed Piper default
+voice_speed = 1.0
 sections = ["health", "messages", "calendar", "world"]
 
 [digest.health]
@@ -94,26 +95,28 @@ EOF
 
 Hacker News, iMessage, and Apple Music work automatically on macOS with no setup.
 
-### 5. Set your TTS API key
+### 5. Optional: choose a voice
+
+The default is local **Piper**; it needs no key. To add a voice, download one
+once (see the Voice Engine document). A cloud voice also needs
+`ULTRON_ALLOW_CLOUD_TTS=1` before the process starts; without it an explicit
+cloud choice fails and no audio is made.
 
 ```bash
-# Cartesia (sign up at https://play.cartesia.ai)
-export CARTESIA_API_KEY="sk_car_..."
-
-# Or OpenAI (https://platform.openai.com/api-keys)
-export OPENAI_API_KEY="sk-proj-..."
+# Local Piper is the default; no key is needed.
+ultron digest --fresh
 ```
 
 ### 6. Run your first digest
 
 ```bash
-CARTESIA_API_KEY="sk_car_..." ultron digest --fresh
+ultron digest --fresh
 ```
 
 The digest will:
 1. Collect data from all connected sources
 2. Synthesize a spoken briefing with Qwen3.5 9B
-3. Generate audio with the Cartesia Alistair voice
+3. Generate audio with the local Piper voice
 4. Print the text and play the audio
 
 ## CLI Commands
@@ -148,11 +151,12 @@ The `sections` list controls what the digest covers, in order of priority:
 
 ### TTS Voices
 
-Cartesia uses `sonic-3` by default. Set `CARTESIA_MODEL` to use another
-supported model; an explicit backend constructor model takes precedence.
-For example: `CARTESIA_MODEL=sonic-3.5 ultron digest --fresh`.
+Local **Piper** is the default (`tts_backend = "piper"`, empty `voice_id` uses
+the installed default). It needs no key and makes no network request during
+synthesis. The cloud options below are opt-in: set `ULTRON_ALLOW_CLOUD_TTS=1`
+and restart before selecting one.
 
-**Cartesia** (recommended — natural, expressive):
+**Cartesia** (opt-in; expressive):
 | Voice | ID | Description |
 |-------|----|-------------|
 | Alistair | `c8f7835e-28a3-4f0c-80d7-c1302ac62aae` | Sophisticated British male |
@@ -160,7 +164,11 @@ For example: `CARTESIA_MODEL=sonic-3.5 ultron digest --fresh`.
 | Harrison | `df89f42f-f285-4613-adbf-14eedcec4c9e` | Crisp, professional British male |
 | Sterling | `b134c304-d095-4d2b-a77a-914f5e8e84e7` | Deep, commanding, dignified |
 
-**OpenAI TTS**:
+Cartesia uses `sonic-3` by default. Set `CARTESIA_MODEL` to use another
+supported model; an explicit backend constructor model takes precedence.
+For example: `CARTESIA_MODEL=sonic-3.5 ultron digest --fresh`.
+
+**OpenAI TTS** (opt-in):
 | Voice | Description |
 |-------|-------------|
 | `onyx` | Deep male |
@@ -219,7 +227,10 @@ The desktop and browser apps show an inline audio player when a digest is genera
 
 **GitHub 403** — Your personal access token needs the `notifications` permission under Account permissions (not Repository permissions).
 
-**Audio not playing** — Ensure `CARTESIA_API_KEY` or `OPENAI_API_KEY` is set. Check credits at https://play.cartesia.ai or https://platform.openai.com.
+**Audio not playing** — Check that a Piper voice is installed (the setup guide
+shows the download command). If you chose a cloud backend, set
+`ULTRON_ALLOW_CLOUD_TTS=1`, provide its key, and restart; otherwise the request
+fails clearly and no audio is made.
 
 On native Windows, install the playback dependencies with
 `pip install "openjarvis[speech]"`. If an external audio player is unavailable,

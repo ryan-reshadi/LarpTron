@@ -123,6 +123,13 @@ voice = [
     "sounddevice>=0.5",  # play_wav / record_until_silence in speech/voice_io.py
     "numpy>=1.24",
 ]
+# Piper: the small CPU-first local voice used by the HUD. One ~61 MB ONNX model
+# per voice, no API key, and no network request during synthesis.
+voice-piper = [
+    # 1.9.1 is the tested API: piper_tts.PiperVoice + SynthesisConfig.
+    "piper-tts>=1.9.1",
+    "numpy>=1.24",
+]
 openhands = ["openhands-sdk>=1.0; python_version >= '3.12'"]
 # Apple Foundation Models (on-device AFM 3). Needs an Apple Silicon Mac on
 # macOS 26+ with Apple Intelligence enabled. The SDK compiles Swift bindings

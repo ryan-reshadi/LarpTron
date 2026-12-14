@@ -1,8 +1,9 @@
-"""Ultron's voice: a deep Edge neural voice plus a metallic, layered effect.
+"""Ultron's legacy Edge voice: a cloud neural voice plus the metallic effect.
 
-Used by the desktop app, the HUD (/v1/ultron/speak) and Telegram voice notes.
-ponytail: plain numpy/scipy filters (comb + doubling + ring mod), no DSP library.
-Tune with ULTRON_VOICE / ULTRON_PITCH / ULTRON_FX (0 = clean, 1 = default, 2 = heavy).
+The HUD no longer uses this module; it has the local Piper profile.  The
+desktop app and Telegram still use it as their preferred voice.  It is cloud
+TTS and therefore requires ``ULTRON_ALLOW_CLOUD_TTS=1``; without that opt-in
+``synth`` raises before importing or contacting Edge TTS.
 """
 
 from __future__ import annotations
@@ -44,7 +45,14 @@ def fx(audio: np.ndarray, sr: int, amount: float | None = None) -> np.ndarray:
 
 
 def synth(text: str, voice: str | None = None) -> tuple[np.ndarray, int]:
-    """Text -> (mono float32 audio with the Ultron effect, sample rate). Needs internet (Edge TTS)."""
+    """Text -> (mono float32 audio with the Ultron effect, sample rate).
+
+    Cloud Edge TTS is disabled unless ``ULTRON_ALLOW_CLOUD_TTS=1``.
+    """
+    from ultron.speech.cloud_policy import report_cloud_tts, require_cloud_tts
+
+    require_cloud_tts("edge")
+    report_cloud_tts("edge")
     import edge_tts
     import soundfile as sf
 

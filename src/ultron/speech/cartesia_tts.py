@@ -12,6 +12,11 @@ from typing import List
 import httpx
 
 from ultron.core.registry import TTSRegistry
+from ultron.speech.cloud_policy import (
+    cloud_tts_enabled,
+    report_cloud_tts,
+    require_cloud_tts,
+)
 from ultron.speech.tts import TTSBackend, TTSResult
 
 _CARTESIA_API_BASE = "https://api.cartesia.ai"
@@ -84,6 +89,8 @@ class CartesiaTTSBackend(TTSBackend):
         output_format: str = "mp3",
         language: str = "",
     ) -> TTSResult:
+        require_cloud_tts(self.backend_id)
+        report_cloud_tts(self.backend_id)
         if not self._api_key:
             raise RuntimeError("CARTESIA_API_KEY not set")
 
@@ -109,7 +116,7 @@ class CartesiaTTSBackend(TTSBackend):
         )
 
     def available_voices(self) -> List[str]:
-        if not self._api_key:
+        if not cloud_tts_enabled() or not self._api_key:
             return []
         resp = httpx.get(
             f"{_CARTESIA_API_BASE}/voices",
@@ -123,4 +130,4 @@ class CartesiaTTSBackend(TTSBackend):
         return [v["id"] for v in resp.json()]
 
     def health(self) -> bool:
-        return bool(self._api_key)
+        return cloud_tts_enabled() and bool(self._api_key)

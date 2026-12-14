@@ -1061,6 +1061,12 @@ async def speech_health(request: Request):
 # request cannot occupy that thread for minutes.
 _MAX_TTS_CHARS = 5000
 
+_TTS_LOCAL_HINT = (
+    "No local text-to-speech backend is ready. Install Piper with "
+    "`uv sync --extra voice-piper` and download a voice, or set "
+    "ULTRON_ALLOW_CLOUD_TTS=1 to enable a configured cloud voice."
+)
+
 
 async def _resolve_tts_backend(request: Request):
     """Return a healthy TTS backend, resolved once and cached on app state.
@@ -1070,7 +1076,22 @@ async def _resolve_tts_backend(request: Request):
     """
     app = request.app
     if getattr(app.state, "tts_resolved", False):
-        return getattr(app.state, "tts_backend", None)
+        backend = getattr(app.state, "tts_backend", None)
+        # A backend can be cached from a process that had the opt-in.  Never
+        # return a cloud backend after the opt-in is gone.
+        from ultron.speech.cloud_policy import (
+            CLOUD_BACKENDS,
+            CloudTTSDisabled,
+            cloud_tts_enabled,
+        )
+
+        if (
+            backend is not None
+            and getattr(backend, "backend_id", "") in CLOUD_BACKENDS
+            and not cloud_tts_enabled()
+        ):
+            raise CloudTTSDisabled(getattr(backend, "backend_id", "cloud"))
+        return backend
 
     # The first health probe can load Kokoro's model. A shared task keeps that
     # work off the event loop and coalesces concurrent probes, including when
@@ -1140,11 +1161,14 @@ async def synthesize_speech(request: Request, body: SpeechSynthesizeRequest):
             detail=f"Text exceeds {_MAX_TTS_CHARS} characters",
         )
 
-    backend = await _resolve_tts_backend(request)
+    from ultron.speech.cloud_policy import CloudTTSDisabled
+
+    try:
+        backend = await _resolve_tts_backend(request)
+    except CloudTTSDisabled as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     if backend is None:
-        raise HTTPException(
-            status_code=501, detail="No text-to-speech backend available"
-        )
+        raise HTTPException(status_code=501, detail=_TTS_LOCAL_HINT)
 
     voice_id, speed = _tts_voice_and_speed(request, backend)
     if body.voice_id:
@@ -1160,16 +1184,28 @@ async def synthesize_speech(request: Request, body: SpeechSynthesizeRequest):
             speed=speed,
             output_format="wav",
         )
+    except CloudTTSDisabled as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:
+        # A local model can disappear between the health check and use.
+        try:
+            from ultron.speech.local_voice import VoiceUnavailable
+        except Exception:
+            VoiceUnavailable = None  # type: ignore[assignment,misc]
+        if VoiceUnavailable is not None and isinstance(exc, VoiceUnavailable):
+            logger.warning("Local speech synthesis failed: %s", exc)
+            raise HTTPException(status_code=503, detail=str(exc)) from exc
         logger.exception("Speech synthesis failed")
         raise HTTPException(status_code=500, detail="Speech synthesis failed") from exc
 
+    backend_id = getattr(backend, "backend_id", "")
     return Response(
         content=result.audio,
         media_type="audio/wav",
         headers={
             "X-Voice-Id": result.voice_id or voice_id,
             "X-Sample-Rate": str(result.sample_rate),
+            "X-Voice-Backend": backend_id,
         },
     )
 
@@ -1177,16 +1213,37 @@ async def synthesize_speech(request: Request, body: SpeechSynthesizeRequest):
 @speech_router.get("/tts/health")
 async def tts_health(request: Request):
     """Report whether voice output is available, and with which voice."""
-    backend = await _resolve_tts_backend(request)
+    from ultron.speech.cloud_policy import (
+        CLOUD_BACKENDS,
+        CloudTTSDisabled,
+        cloud_tts_enabled,
+    )
+
+    allowed = cloud_tts_enabled()
+    try:
+        backend = await _resolve_tts_backend(request)
+    except CloudTTSDisabled as exc:
+        return {
+            "available": False,
+            "reason": str(exc),
+            "cloud_allowed": allowed,
+        }
     if backend is None:
-        return {"available": False, "reason": "No text-to-speech backend available"}
+        return {
+            "available": False,
+            "reason": _TTS_LOCAL_HINT,
+            "cloud_allowed": allowed,
+        }
 
     voice_id, speed = _tts_voice_and_speed(request, backend)
+    backend_id = getattr(backend, "backend_id", "")
     return {
         "available": True,
-        "backend": getattr(backend, "backend_id", ""),
+        "backend": backend_id,
         "voice_id": voice_id,
         "speed": speed,
+        "cloud_allowed": allowed,
+        "cloud": backend_id in CLOUD_BACKENDS,
     }
 
 

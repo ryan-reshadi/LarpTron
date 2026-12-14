@@ -20,6 +20,12 @@ interface TtsStore {
   errorId: string | null;
   /** null until the health probe has answered. */
   available: boolean | null;
+  /** Backend reported by the server, e.g. piper or openai_tts. */
+  backend: string | null;
+  /** True only when the server selected a cloud backend with its opt-in. */
+  cloud: boolean;
+  /** Actionable reason the backend is unavailable, if the server gave one. */
+  reason: string | null;
   /** Last message spoken by autoplay, so a re-render never repeats it. */
   autoSpokenId: string | null;
   speak: (id: string, text: string) => Promise<void>;
@@ -80,17 +86,25 @@ export const useTtsStore = create<TtsStore>((set, get) => ({
   error: null,
   errorId: null,
   available: null,
+  backend: null,
+  cloud: false,
+  reason: null,
   autoSpokenId: null,
 
   ensureHealth: () => {
     if (healthProbe) return healthProbe;
     healthProbe = fetchTtsHealth()
       .then((health) => {
-        set({ available: health.available });
+        set({
+          available: health.available,
+          backend: health.backend ?? null,
+          cloud: health.cloud === true,
+          reason: health.available ? null : health.reason ?? 'Voice backend is unavailable',
+        });
         if (!health.available) healthProbe = null;
       })
       .catch(() => {
-        set({ available: false });
+        set({ available: false, reason: 'Voice service is unreachable' });
         healthProbe = null;
       });
     return healthProbe;
@@ -165,6 +179,9 @@ export function __resetTtsForTests(): void {
     error: null,
     errorId: null,
     available: null,
+    backend: null,
+    cloud: false,
+    reason: null,
     autoSpokenId: null,
   });
 }

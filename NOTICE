@@ -1,6 +1,12 @@
 Ultron (Open Ultron)
 Copyright 2026 Nitish (https://github.com/codeWithNitish01)
 
+Modifications for the local-first variant
+Copyright 2026 Ryan Reshadi
+This repository changes the default model routing to a local Ollama model, makes
+the cloud opt-in, switches the risky tool groups off by default, and uses local
+Piper speech instead of a cloud voice.
+
 This software is a derivative work based on OpenJarvis
 (https://github.com/open-jarvis/OpenJarvis), used under the Apache License,
 Version 2.0. The Apache License and the original copyright notices are retained

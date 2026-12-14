@@ -9,6 +9,7 @@ from typing import Optional
 import click
 from rich.console import Console
 from rich.markdown import Markdown
+from rich.markup import escape
 
 from ultron.agents.digest_store import DigestStore
 from ultron.core.config import DEFAULT_CONFIG_PATH, load_config
@@ -229,7 +230,12 @@ def digest(
             _play_audio(audio_path)
         elif not text_only:
             console.print("[yellow]Audio unavailable — TTS failed.[/yellow]")
-            console.print("[yellow]Check your TTS backend and credentials.[/yellow]")
+            if artifact.audio_error:
+                console.print(f"[yellow]{escape(artifact.audio_error)}[/yellow]")
+            else:
+                console.print(
+                    "[yellow]Check your TTS backend and credentials.[/yellow]"
+                )
 
         return
 
@@ -267,6 +273,12 @@ def digest(
     if not text_only and has_audio:
         console.print("[dim]Playing audio...[/dim]")
         _play_audio(audio_path)
+    elif not text_only:
+        console.print("[yellow]Audio unavailable — TTS failed.[/yellow]")
+        if artifact.audio_error:
+            console.print(f"[yellow]{escape(artifact.audio_error)}[/yellow]")
+        else:
+            console.print("[yellow]Check your TTS backend and credentials.[/yellow]")
 
 
 def _handle_schedule(console: Console, schedule: str) -> None:

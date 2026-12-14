@@ -190,6 +190,19 @@ describe('shared voice output', () => {
     expect(useTtsStore.getState().available).toBe(true);
   });
 
+  it('carries the actionable reason when the backend is unavailable', async () => {
+    health.mockResolvedValue({
+      available: false,
+      reason: 'Cloud TTS is disabled. Set ULTRON_ALLOW_CLOUD_TTS=1 or use Piper.',
+      cloud_allowed: false,
+    });
+
+    await useTtsStore.getState().ensureHealth();
+
+    expect(useTtsStore.getState().available).toBe(false);
+    expect(useTtsStore.getState().reason).toContain('ULTRON_ALLOW_CLOUD_TTS');
+  });
+
   it('retries health after an unavailable response', async () => {
     health.mockResolvedValueOnce({ available: false });
     health.mockResolvedValueOnce({ available: true });
@@ -212,6 +225,20 @@ describe('shared voice output', () => {
 
     expect(health).toHaveBeenCalledTimes(2);
     expect(useTtsStore.getState().available).toBe(true);
+  });
+
+  it('records the selected backend and reports a cloud voice', async () => {
+    health.mockResolvedValue({
+      available: true,
+      backend: 'openai_tts',
+      cloud: true,
+      cloud_allowed: true,
+    });
+
+    await useTtsStore.getState().ensureHealth();
+
+    expect(useTtsStore.getState().backend).toBe('openai_tts');
+    expect(useTtsStore.getState().cloud).toBe(true);
   });
 });
 

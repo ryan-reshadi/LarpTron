@@ -1631,13 +1631,15 @@ class SpeechConfig:
     language: str = ""  # Empty = auto-detect
     device: str = "auto"  # "auto", "cpu", "cuda"
     compute_type: str = "float16"  # "float16", "int8", "float32"
-    # Text-to-speech. ``voice_id`` is interpreted by ``tts_backend`` only --
-    # voice IDs are not portable between backends, so if voice output falls
-    # back to a different backend that backend's own default voice is used.
+    # Text-to-speech. Local Piper is the default and needs no key.  Cloud
+    # backends require ULTRON_ALLOW_CLOUD_TTS=1; without it they fail clearly.
+    # ``voice_id`` is interpreted by ``tts_backend`` only -- voice IDs are not
+    # portable, so a fallback backend uses its own installed default.  Empty
+    # means "use the backend default" (Piper picks an installed voice).
     # Kokoro IDs: bm_george / bm_lewis (British male), bf_emma / bf_isabella
     # (British female), af_* / am_* (American).
-    tts_backend: str = "kokoro"  # "kokoro", "openai_tts", "cartesia", "elevenlabs"
-    voice_id: str = "bm_george"
+    tts_backend: str = "piper"  # "piper", "kokoro", or a Cloud opt-in backend
+    voice_id: str = ""
     voice_speed: float = 1.0
 
 
@@ -1758,7 +1760,8 @@ class DigestConfig:
     honorific: str = "sir"
     voice_id: str = ""
     voice_speed: float = 1.0
-    tts_backend: str = "cartesia"
+    # Local by default.  A cloud backend also needs ULTRON_ALLOW_CLOUD_TTS=1.
+    tts_backend: str = "piper"
     messages: DigestSectionConfig = field(
         default_factory=lambda: DigestSectionConfig(
             sources=["gmail", "slack", "google_tasks"]

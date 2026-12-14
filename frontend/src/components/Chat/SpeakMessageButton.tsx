@@ -10,7 +10,7 @@ interface Props {
 /** Reads one assistant message aloud through the server's TTS backend. */
 export function SpeakMessageButton({ messageId, content }: Props) {
   const voiceOutputEnabled = useAppStore((s) => s.settings.voiceOutputEnabled);
-  const { speak, stop, speakingId, available, state, error, errorId } = useTts();
+  const { speak, stop, speakingId, available, state, error, errorId, cloud } = useTts();
 
   if (!voiceOutputEnabled || !available) return null;
 
@@ -35,7 +35,9 @@ export function SpeakMessageButton({ messageId, content }: Props) {
             ? 'Synthesizing...'
             : isMine && state === 'speaking'
               ? 'Stop'
-              : 'Read aloud')
+              : cloud
+                ? 'Read aloud (cloud voice enabled)'
+                : 'Read aloud')
         }
         aria-label={busy ? 'Stop reading message' : 'Read message aloud'}
       >

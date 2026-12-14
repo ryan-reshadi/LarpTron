@@ -10,6 +10,10 @@ def test_speech_config_defaults():
     assert cfg.language == ""
     assert cfg.device == "auto"
     assert cfg.compute_type == "float16"
+    assert cfg.tts_backend == "piper"
+    assert cfg.voice_id == ""
+    assert UltronConfig().digest.tts_backend == "piper"
+    assert UltronConfig().digest.voice_id == ""
 
 
 def test_ultron_config_has_speech():

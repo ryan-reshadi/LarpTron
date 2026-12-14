@@ -10,6 +10,7 @@ from ultron.tools.approval_store import (
     STATUS_DENIED,
     ApprovalStore,
     PendingAction,
+    action_is_expired,
 )
 
 try:
@@ -60,6 +61,9 @@ async def approve_action(action_id: str) -> Dict[str, Any]:
     action = store.get_action(action_id)
     if action is None:
         raise HTTPException(status_code=404, detail="Action not found")
+    if action_is_expired(action):
+        # A late decision must not revive an expired approval.
+        raise HTTPException(status_code=410, detail="Action has expired")
     store.update_status(action_id, STATUS_APPROVED)
     logger.info("Action %s approved via UI", action_id)
     return {"status": "approved", "id": action_id}
@@ -71,6 +75,8 @@ async def deny_action(action_id: str) -> Dict[str, Any]:
     action = store.get_action(action_id)
     if action is None:
         raise HTTPException(status_code=404, detail="Action not found")
+    if action_is_expired(action):
+        raise HTTPException(status_code=410, detail="Action has expired")
     store.update_status(action_id, STATUS_DENIED)
     logger.info("Action %s denied via UI", action_id)
     return {"status": "denied", "id": action_id}

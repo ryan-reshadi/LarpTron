@@ -3,7 +3,7 @@
 #
 # Requirements:
 #   - Ollama or vLLM running locally
-#   - Cartesia or OpenAI API key for TTS
+#   - A local Piper voice for TTS (no API key)
 
 [engine]
 default = "ollama"
@@ -32,9 +32,9 @@ schedule = "0 7 * * *"
 timezone = "America/New_York"      # Change to your timezone
 persona = "ultron"
 honorific = "sir"
-tts_backend = "openai"             # OpenAI TTS works everywhere
-voice_id = "onyx"                  # Deep male voice
-voice_speed = 1.1
+tts_backend = "piper"              # local; cloud needs ULTRON_ALLOW_CLOUD_TTS=1
+voice_id = ""                      # empty = installed Piper default
+voice_speed = 1.0
 
 sections = ["health", "messages", "calendar", "world"]
 

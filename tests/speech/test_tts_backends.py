@@ -9,6 +9,13 @@ import pytest
 from ultron.core.registry import TTSRegistry
 from ultron.speech.tts import TTSResult
 
+
+@pytest.fixture(autouse=True)
+def _allow_cloud_tts(monkeypatch):
+    """This file exercises cloud backends; opt in explicitly for each test."""
+    monkeypatch.setenv("ULTRON_ALLOW_CLOUD_TTS", "1")
+
+
 # ---------------------------------------------------------------------------
 # TTSResult tests
 # ---------------------------------------------------------------------------

@@ -9,6 +9,14 @@ from ultron.core.registry import AgentRegistry
 from ultron.core.types import ToolResult
 
 
+def test_morning_digest_default_tts_is_local_piper():
+    from ultron.agents.morning_digest import MorningDigestAgent
+
+    agent = MorningDigestAgent(MagicMock(), "test-model", tools=[])
+
+    assert agent._tts_backend == "piper"
+
+
 def test_morning_digest_registered():
     from ultron.agents.morning_digest import MorningDigestAgent
 
@@ -73,6 +81,53 @@ def test_morning_digest_run(tmp_path):
         "slack|next meeting|readiness|hrv|weather"
     ).split("|"):
         assert forbidden not in prompt
+
+
+def test_morning_digest_records_tts_failure(tmp_path):
+    from ultron.agents.digest_store import DigestStore
+    from ultron.agents.morning_digest import MorningDigestAgent
+
+    mock_engine = MagicMock()
+    mock_engine.generate.return_value = {
+        "content": "Good morning sir. AtlasDB 1.0 was released.",
+        "finish_reason": "stop",
+        "usage": {},
+    }
+    collect = ToolResult(
+        tool_name="digest_collect",
+        content="=== WORLD ===\nAtlasDB 1.0 Released\n",
+        success=True,
+    )
+    tts_failure = ToolResult(
+        tool_name="text_to_speech",
+        content=(
+            "Cloud TTS backend 'openai_tts' is disabled. "
+            "Set ULTRON_ALLOW_CLOUD_TTS=1."
+        ),
+        success=False,
+    )
+    db_path = str(tmp_path / "digest.db")
+    agent = MorningDigestAgent(
+        mock_engine,
+        "test-model",
+        tools=[],
+        sections=["world"],
+        section_sources={"world": ["hackernews"]},
+        digest_store_path=db_path,
+    )
+
+    with patch.object(
+        agent._executor, "execute", side_effect=[collect, tts_failure]
+    ):
+        result = agent.run("Generate morning digest")
+
+    assert result.metadata["audio_path"] == ""
+    assert "ULTRON_ALLOW_CLOUD_TTS" in result.metadata["audio_error"]
+    store = DigestStore(db_path=db_path)
+    artifact = store.get_latest()
+    assert artifact is not None
+    assert "ULTRON_ALLOW_CLOUD_TTS" in artifact.audio_error
+    store.close()
 
 
 def test_load_persona():

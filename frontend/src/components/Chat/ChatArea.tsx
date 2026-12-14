@@ -34,6 +34,8 @@ export function ChatArea() {
   // autoSpokenId fences the message so re-renders cannot repeat it.
   const voiceOutputEnabled = useAppStore((s) => s.settings.voiceOutputEnabled);
   const voiceAutoplay = useAppStore((s) => s.settings.voiceAutoplay);
+  const ttsAvailable = useTtsStore((s) => s.available);
+  const ttsReason = useTtsStore((s) => s.reason);
   // Probe the backend as soon as voice output is switched on. Without this the
   // first reply could never autoplay: `available` is only set by ensureHealth,
   // which until now ran solely from the per-message read-aloud button -- and
@@ -173,6 +175,20 @@ export function ChatArea() {
           >
             <X size={14} />
           </button>
+        </div>
+      )}
+      {voiceOutputEnabled && ttsAvailable === false && (
+        <div
+          role="alert"
+          className="mx-4 mb-2 px-4 py-3 rounded-lg text-sm shrink-0"
+          style={{
+            background: 'var(--color-bg-secondary)',
+            border: '1px solid var(--color-border)',
+            color: 'var(--color-text-secondary)',
+          }}
+        >
+          <strong style={{ color: 'var(--color-text)' }}>Voice output is unavailable.</strong>{' '}
+          {ttsReason || 'Check the voice backend in Settings.'}
         </div>
       )}
       <div

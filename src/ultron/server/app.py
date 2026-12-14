@@ -462,6 +462,17 @@ def create_app(
     async def _shutdown_analytics() -> None:
         stop_analytics(app)
 
+    @app.on_event("shutdown")
+    async def _shutdown_workers() -> None:
+        # Closing the process manager stops fake jobs and releases leases. A
+        # real provider would be left running until its own recovery path.
+        try:
+            from ultron.workers import reset_worker_manager
+
+            reset_worker_manager()
+        except Exception:
+            logger.debug("worker manager shutdown failed", exc_info=True)
+
     # Stop the background memory service cleanly when the server shuts down.
     if memory_service is not None:
 
@@ -484,8 +495,10 @@ def create_app(
     app.include_router(analytics_router)
     from ultron.server import app_tracker, assistant_tools
     from ultron.server.ultron_brain import ultron_router
+    from ultron.server.worker_routes import router as worker_router
 
     app.include_router(ultron_router)
+    app.include_router(worker_router)
     app_tracker.start()  # Windows app-usage sampler (app names only, local DB)
     assistant_tools.start()  # reminders + daily morning brief
     include_all_routes(app)

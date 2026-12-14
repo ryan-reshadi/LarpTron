@@ -5,7 +5,7 @@
 # Requirements:
 #   - Ollama installed with any model
 #   - Google OAuth credentials (ultron connect gdrive)
-#   - OpenAI API key for TTS (or skip audio with --text-only)
+#   - A local Piper voice (no API key; or skip audio with --text-only)
 
 [engine]
 default = "ollama"
@@ -20,8 +20,8 @@ enabled = ["digest_collect", "text_to_speech"]
 enabled = true
 persona = "ultron"
 honorific = "sir"
-tts_backend = "openai"
-voice_id = "onyx"
+tts_backend = "piper"
+voice_id = ""
 sections = ["messages", "calendar"]
 
 [digest.messages]

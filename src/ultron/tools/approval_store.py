@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import threading
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
@@ -144,6 +145,40 @@ class PermissionRule:
         )
 
 
+def _parse_time(value: Any) -> Optional[datetime]:
+    text = str(value or "").strip()
+    if not text:
+        return None
+    try:
+        parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed
+
+
+def action_is_expired(
+    action: PendingAction, *, now: Optional[datetime] = None
+) -> bool:
+    """One owner of the expiry rule.
+
+    An action is expired when its TTL passed and no decision was made inside
+    the TTL. A decision made after expiry does not revive it, so an expired
+    approval can never be treated as approved.
+    """
+    expires = _parse_time(action.expires_at)
+    if expires is None:
+        return False
+    moment = now or datetime.now(timezone.utc)
+    if expires > moment:
+        return False
+    decided = _parse_time(action.decision_at)
+    if decided is not None and decided <= expires:
+        return False
+    return True
+
+
 class ApprovalStore:
     """SQLite store for proactive agent action approvals and permission memory."""
 
@@ -152,8 +187,15 @@ class ApprovalStore:
             db_path = str(get_config_dir() / "approvals.db")
         self._db_path = db_path
         Path(db_path).parent.mkdir(parents=True, exist_ok=True)
-        self._conn = sqlite3.connect(db_path, check_same_thread=False)
+        # One connection is shared by route handlers, the proactive agent and
+        # the worker manager. Serialise access so concurrent review requests
+        # cannot interleave a read-modify-write.
+        self._lock = threading.RLock()
+        self._conn = sqlite3.connect(
+            db_path, check_same_thread=False, timeout=15.0
+        )
         self._conn.execute("PRAGMA journal_mode=WAL")
+        self._conn.execute("PRAGMA busy_timeout=15000")
         self._create_tables()
         self._conn.commit()
 
@@ -182,6 +224,30 @@ class ApprovalStore:
                 notes TEXT NOT NULL DEFAULT ''
             );
         """)
+        # A worker result has exactly one live approval. Older duplicates,
+        # created before this constraint existed, are marked expired; the
+        # newest stays live. Expired rows keep their history and can never be
+        # approved. Other action types keep the queue semantics: the same
+        # permission key may hold several pending proposals.
+        self._conn.execute(
+            "UPDATE pending_actions SET status = ? WHERE status = ?"
+            " AND action_type = 'worker_result' AND EXISTS ("
+            "SELECT 1 FROM pending_actions newer"
+            " WHERE newer.status = ?"
+            " AND newer.action_type = 'worker_result'"
+            " AND newer.permission_key = pending_actions.permission_key"
+            " AND (newer.created_at > pending_actions.created_at"
+            " OR (newer.created_at = pending_actions.created_at"
+            " AND newer.id > pending_actions.id)))",
+            (STATUS_EXPIRED, STATUS_PENDING, STATUS_PENDING),
+        )
+        # The partial index makes the rule hold for every process and every
+        # store instance that opens this database file.
+        self._conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_pending_actions_live_result"
+            " ON pending_actions (permission_key)"
+            " WHERE status = 'pending' AND action_type = 'worker_result'"
+        )
 
     # -- Pending actions -------------------------------------------------------
 
@@ -194,7 +260,11 @@ class ApprovalStore:
         tier: str,
         ttl_hours: int = 24,
     ) -> PendingAction:
-        """Create and persist a new pending action."""
+        """Create and persist a new pending action.
+
+        A live worker-result approval for the same permission key is protected
+        by a unique index: this call raises instead of replacing it.
+        """
         now = datetime.now(timezone.utc)
         action = PendingAction(
             id=uuid.uuid4().hex[:12],
@@ -207,13 +277,19 @@ class ApprovalStore:
             created_at=now.isoformat(),
             expires_at=(now + timedelta(hours=ttl_hours)).isoformat(),
         )
+        with self._lock:
+            self._insert_action_locked(action)
+            self._conn.commit()
+        return action
+
+    def _insert_action_locked(self, action: PendingAction) -> None:
+        """Insert one action row inside the caller's transaction."""
         self._conn.execute(
-            """
-            INSERT OR REPLACE INTO pending_actions
-                (id, action_type, description, payload, permission_key,
-                 tier, status, created_at, expires_at, notification_sent, decision_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
+            "INSERT INTO pending_actions"
+            " (id, action_type, description, payload, permission_key,"
+            "  tier, status, created_at, expires_at, notification_sent,"
+            "  decision_at)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
                 action.id,
                 action.action_type,
@@ -228,38 +304,161 @@ class ApprovalStore:
                 action.decision_at,
             ),
         )
-        self._conn.commit()
-        return action
+
+    def queue_unique_action(
+        self,
+        action_type: str,
+        description: str,
+        payload: Dict[str, Any],
+        permission_key: str,
+        tier: str,
+        ttl_hours: int = 24,
+    ) -> PendingAction:
+        """Create the one live approval for a key, or reuse the existing one.
+
+        Unlike :meth:`queue_action`, this is an insert-if-absent: the read and
+        the insert share one ``BEGIN IMMEDIATE`` transaction, so two processes
+        or two store instances on the same database cannot both create an
+        approval for one permission key. Worker results use it so a task can
+        never have two live approvals with different ids.
+        """
+        now = datetime.now(timezone.utc)
+        with self._lock:
+            return self._queue_unique_action_locked(
+                action_type=action_type,
+                description=description,
+                payload=payload,
+                permission_key=permission_key,
+                tier=tier,
+                ttl_hours=ttl_hours,
+                now=now,
+            )
+
+    def _queue_unique_action_locked(
+        self,
+        *,
+        action_type: str,
+        description: str,
+        payload: Dict[str, Any],
+        permission_key: str,
+        tier: str,
+        ttl_hours: int,
+        now: datetime,
+    ) -> PendingAction:
+        if self._conn.in_transaction:
+            self._conn.commit()
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            self._conn.execute(
+                "UPDATE pending_actions SET status = ? WHERE permission_key = ?"
+                " AND action_type = ? AND status = ? AND expires_at <= ?",
+                (
+                    STATUS_EXPIRED,
+                    permission_key,
+                    action_type,
+                    STATUS_PENDING,
+                    now.isoformat(),
+                ),
+            )
+            row = self._conn.execute(
+                "SELECT id, action_type, description, payload, permission_key, "
+                "tier, status, created_at, expires_at, notification_sent, "
+                "decision_at FROM pending_actions WHERE permission_key = ? "
+                "AND action_type = ? AND status = ? AND expires_at > ? "
+                "ORDER BY created_at DESC, id DESC LIMIT 1",
+                (
+                    permission_key,
+                    action_type,
+                    STATUS_PENDING,
+                    now.isoformat(),
+                ),
+            ).fetchone()
+            if row is not None:
+                self._conn.commit()
+                return PendingAction.from_row(row)
+            action = PendingAction(
+                id=uuid.uuid4().hex[:12],
+                action_type=action_type,
+                description=description,
+                payload=payload,
+                permission_key=permission_key,
+                tier=tier,
+                status=STATUS_PENDING,
+                created_at=now.isoformat(),
+                expires_at=(now + timedelta(hours=ttl_hours)).isoformat(),
+            )
+            self._insert_action_locked(action)
+            self._conn.commit()
+            return action
+        except BaseException:
+            self._conn.rollback()
+            raise
 
     def get_action(self, action_id: str) -> Optional[PendingAction]:
-        row = self._conn.execute(
-            "SELECT id, action_type, description, payload, permission_key, "
-            "tier, status, created_at, expires_at, notification_sent, decision_at "
-            "FROM pending_actions WHERE id = ?",
-            (action_id,),
-        ).fetchone()
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT id, action_type, description, payload, permission_key, "
+                "tier, status, created_at, expires_at, notification_sent, decision_at "
+                "FROM pending_actions WHERE id = ?",
+                (action_id,),
+            ).fetchone()
+        return PendingAction.from_row(row) if row else None
+
+    def get_actions(self, action_ids: List[str]) -> Dict[str, PendingAction]:
+        """Fetch several actions with one query, keyed by id.
+
+        Task listing uses this to avoid an approval lookup per task.
+        """
+        ids = [str(item) for item in action_ids if item]
+        if not ids:
+            return {}
+        placeholders = ", ".join("?" for _ in ids)
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT id, action_type, description, payload, permission_key, "
+                "tier, status, created_at, expires_at, notification_sent, decision_at "
+                f"FROM pending_actions WHERE id IN ({placeholders})",
+                tuple(ids),
+            ).fetchall()
+        return {row[0]: PendingAction.from_row(row) for row in rows}
+
+    def find_pending_by_permission_key(
+        self, permission_key: str
+    ) -> Optional[PendingAction]:
+        """The newest still-pending action for a permission key, if any."""
+        now = datetime.now(timezone.utc).isoformat()
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT id, action_type, description, payload, permission_key, "
+                "tier, status, created_at, expires_at, notification_sent, decision_at "
+                "FROM pending_actions WHERE permission_key = ? AND status = ? "
+                "AND expires_at > ? ORDER BY created_at DESC LIMIT 1",
+                (permission_key, STATUS_PENDING, now),
+            ).fetchone()
         return PendingAction.from_row(row) if row else None
 
     def list_pending(self) -> List[PendingAction]:
         """Return all non-expired pending actions."""
         now = datetime.now(timezone.utc).isoformat()
-        rows = self._conn.execute(
-            "SELECT id, action_type, description, payload, permission_key, "
-            "tier, status, created_at, expires_at, notification_sent, decision_at "
-            "FROM pending_actions WHERE status = ? AND expires_at > ? "
-            "ORDER BY created_at",
-            (STATUS_PENDING, now),
-        ).fetchall()
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT id, action_type, description, payload, permission_key, "
+                "tier, status, created_at, expires_at, notification_sent, decision_at "
+                "FROM pending_actions WHERE status = ? AND expires_at > ? "
+                "ORDER BY created_at",
+                (STATUS_PENDING, now),
+            ).fetchall()
         return [PendingAction.from_row(r) for r in rows]
 
     def list_approved(self) -> List[PendingAction]:
         """Return approved-but-not-yet-executed actions."""
-        rows = self._conn.execute(
-            "SELECT id, action_type, description, payload, permission_key, "
-            "tier, status, created_at, expires_at, notification_sent, decision_at "
-            "FROM pending_actions WHERE status = ? ORDER BY created_at",
-            (STATUS_APPROVED,),
-        ).fetchall()
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT id, action_type, description, payload, permission_key, "
+                "tier, status, created_at, expires_at, notification_sent, decision_at "
+                "FROM pending_actions WHERE status = ? ORDER BY created_at",
+                (STATUS_APPROVED,),
+            ).fetchall()
         return [PendingAction.from_row(r) for r in rows]
 
     def update_status(
@@ -270,28 +469,31 @@ class ApprovalStore:
         notification_sent: Optional[bool] = None,
     ) -> None:
         now = datetime.now(timezone.utc).isoformat()
-        if notification_sent is not None:
-            self._conn.execute(
-                "UPDATE pending_actions SET status = ?, decision_at = ?, "
-                "notification_sent = ? WHERE id = ?",
-                (status, now, int(notification_sent), action_id),
-            )
-        else:
-            self._conn.execute(
-                "UPDATE pending_actions SET status = ?, decision_at = ? WHERE id = ?",
-                (status, now, action_id),
-            )
-        self._conn.commit()
+        with self._lock:
+            if notification_sent is not None:
+                self._conn.execute(
+                    "UPDATE pending_actions SET status = ?, decision_at = ?, "
+                    "notification_sent = ? WHERE id = ?",
+                    (status, now, int(notification_sent), action_id),
+                )
+            else:
+                self._conn.execute(
+                    "UPDATE pending_actions SET status = ?, decision_at = ? "
+                    "WHERE id = ?",
+                    (status, now, action_id),
+                )
+            self._conn.commit()
 
     def expire_stale(self) -> int:
         """Mark past-TTL pending actions as expired. Returns count."""
         now = datetime.now(timezone.utc).isoformat()
-        cur = self._conn.execute(
-            "UPDATE pending_actions SET status = ? "
-            "WHERE status = ? AND expires_at <= ?",
-            (STATUS_EXPIRED, STATUS_PENDING, now),
-        )
-        self._conn.commit()
+        with self._lock:
+            cur = self._conn.execute(
+                "UPDATE pending_actions SET status = ? "
+                "WHERE status = ? AND expires_at <= ?",
+                (STATUS_EXPIRED, STATUS_PENDING, now),
+            )
+            self._conn.commit()
         return cur.rowcount
 
     # -- Permission memory -----------------------------------------------------
@@ -384,12 +586,14 @@ class ApprovalStore:
         return seen
 
     def close(self) -> None:
-        self._conn.close()
+        with self._lock:
+            self._conn.close()
 
 
 __all__ = [
     "ApprovalStore",
     "PendingAction",
+    "action_is_expired",
     "PermissionRule",
     "DECISION_ALWAYS_APPROVE",
     "DECISION_ALWAYS_DENY",

@@ -2,13 +2,27 @@ import { Fragment, useCallback, useEffect, useRef, useState } from 'react';
 import type React from 'react';
 import { useNavigate } from 'react-router';
 import { History, Mic, MicOff, Send, Settings2, Square, X } from 'lucide-react';
-import { authHeaders, synthesizeSpeech, transcribeAudio } from '../lib/api';
+import {
+  authHeaders,
+  fetchUltronVoiceInfo,
+  synthesizeUltronVoice,
+  transcribeAudio,
+} from '../lib/api';
+import type { UltronVoiceInfo } from '../lib/api';
 import { drawSphere, fire, makeMesh } from '../lib/neuralSphere';
+import {
+  VOICE_DEFAULTS,
+  buildVoiceRequest,
+  isAbortError,
+  normalizeVoicePrefs,
+  voiceLabel,
+} from '../lib/voice';
+import type { VoiceCharacter, VoicePrefs, VoiceProvider } from '../lib/voice';
 
 /**
  * Ultron voice mode — a holographic HUD around a reactive core.
- * Loop: listen (browser VAD) -> transcribe -> stream reply (OmniRoute cloud
- * combo, local model as backup) -> speak sentence by sentence -> listen.
+ * Loop: listen (browser VAD) -> transcribe -> stream the local reply -> speak
+ * sentence by sentence with a local neural voice -> listen.
  * Rings are SVG rotated by CSS (GPU, crisp at any DPI); only the voice
  * spectrum + core glow are drawn on a small canvas.
  */
@@ -42,11 +56,18 @@ type Settings = {
   accent: Accent;
   ears: 'browser' | 'whisper'; // browser = Edge/Chrome cloud recognition, live + fast
   lang: 'en-IN' | 'en-GB' | 'en-US' | 'hi-IN';
-  engine: 'ultron' | 'browser' | 'kokoro';
+  voiceProvider: VoiceProvider; // local Piper/Kokoro, or the OS browser voice
+  voiceCharacter: VoiceCharacter; // Ultron profile or the clean voice
+  voice: string; // Piper model id
+  voicePinned: boolean; // true once the user picks a specific Piper voice
   browserVoice: string; // '' = best British voice available
   kokoroVoice: string;
-  rate: number;
-  model: 'ultron-free' | 'qwen3.5:2b';
+  voiceSpeed: number;
+  voicePitch: number; // semitones, negative is deeper
+  voiceEffects: number; // 0 = dry, 1 = heavy
+  voiceReverb: number;
+  voiceVolume: number;
+  speakReplies: boolean;
   replyStyle: 'short' | 'detailed';
   callMe: string;
   creator: string; // used only on this PC, never sent to the cloud model
@@ -60,11 +81,19 @@ const DEFAULTS: Settings = {
   accent: 'ultron',
   ears: 'browser',
   lang: 'en-IN',
-  engine: 'ultron',
+  // Local by default: Piper runs on this PC and needs no network.
+  voiceProvider: VOICE_DEFAULTS.provider,
+  voiceCharacter: VOICE_DEFAULTS.character,
+  voice: VOICE_DEFAULTS.voice,
+  voicePinned: false,
   browserVoice: '',
-  kokoroVoice: 'bm_george',
-  rate: 1.05,
-  model: 'ultron-free',
+  kokoroVoice: VOICE_DEFAULTS.kokoroVoice,
+  voiceSpeed: VOICE_DEFAULTS.speed,
+  voicePitch: VOICE_DEFAULTS.pitch,
+  voiceEffects: VOICE_DEFAULTS.effects,
+  voiceReverb: VOICE_DEFAULTS.reverb,
+  voiceVolume: VOICE_DEFAULTS.volume,
+  speakReplies: true,
   replyStyle: 'short',
   callMe: 'sir',
   creator: '',
@@ -74,7 +103,6 @@ const DEFAULTS: Settings = {
   bargeIn: true,
 };
 
-const LOCAL_MODEL = 'qwen3.5:2b';
 const ONSET_MS = 120;
 const MAX_UTTERANCE_MS = 20000;
 const IDLE_RECORDER_RESET_MS = 12000;
@@ -87,9 +115,15 @@ const THRESHOLDS = [0.035, 0.026, 0.018, 0.012, 0.008];
 function loadSettings(): Settings {
   try {
     const saved = JSON.parse(localStorage.getItem('ultron.settings') || '{}');
-    // Ultron -> Ultron: move old saved settings onto Ultron's voice and colour once.
-    if (saved.ultron !== 2) Object.assign(saved, { ultron: 2, engine: 'ultron', accent: 'ultron' });
-    return { ...DEFAULTS, ...saved };
+    // Keep the one-time colour migration. The old "ultron" engine was the
+    // online Edge voice; normalizeVoicePrefs moves it to local Piper instead.
+    if (saved.ultron !== 2) Object.assign(saved, { ultron: 2, accent: 'ultron' });
+    return {
+      ...DEFAULTS,
+      ...saved,
+      ...normalizeVoicePrefs(saved),
+      voicePinned: Boolean(saved.voicePinned),
+    };
   } catch {
     return DEFAULTS;
   }
@@ -134,51 +168,19 @@ function cleanForSpeech(text: string, creator = ''): string {
     .trim();
 }
 
-/** Yields content deltas (and the serving model) from an OpenAI-style SSE stream. */
-async function* streamTokens(url: string, body: object, signal: AbortSignal, headers: HeadersInit = {}) {
-  const res = await fetch(url, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', ...headers },
-    body: JSON.stringify({ ...body, stream: true }),
-    signal,
-  });
-  if (!res.ok || !res.body) throw new Error(`${url} → ${res.status}`);
-  const reader = res.body.getReader();
-  const dec = new TextDecoder();
-  let buf = '';
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) return;
-    buf += dec.decode(value, { stream: true });
-    const lines = buf.split('\n');
-    buf = lines.pop() || '';
-    for (const line of lines) {
-      if (!line.startsWith('data: ')) continue;
-      const data = line.slice(6).trim();
-      if (data === '[DONE]') return;
-      try {
-        const j = JSON.parse(data);
-        if (j.error) throw new Error(j.error.message || 'stream error');
-        const delta = j.choices?.[0]?.delta?.content;
-        if (delta) yield { delta: delta as string, model: (j.model as string) || '' };
-      } catch (e) {
-        if (e instanceof SyntaxError) continue;
-        throw e;
-      }
-    }
-  }
-}
-
-/** Ultron's voice from the local server (deep neural voice + metallic effect). */
-async function ultronSpeech(text: string, signal?: AbortSignal): Promise<Blob> {
-  const r = await fetch('/v1/ultron/speak', {
-    method: 'POST',
-    headers: authHeaders({ 'Content-Type': 'application/json' }),
-    body: JSON.stringify({ text: text.slice(0, 1500) }),
-    signal,
-  });
-  if (!r.ok) throw new Error(`voice ${r.status}`);
-  return r.blob();
+/** Settings subset that the local voice endpoint understands. */
+function voicePrefs(s: Settings): VoicePrefs {
+  return {
+    provider: s.voiceProvider,
+    character: s.voiceCharacter,
+    voice: s.voice,
+    kokoroVoice: s.kokoroVoice,
+    speed: s.voiceSpeed,
+    pitch: s.voicePitch,
+    effects: s.voiceEffects,
+    reverb: s.voiceReverb,
+    volume: s.voiceVolume,
+  };
 }
 
 function pickBrowserVoice(name: string): SpeechSynthesisVoice | undefined {
@@ -231,6 +233,16 @@ export function UltronPage() {
     return () => clearInterval(id);
   }, []);
 
+  // Which brain and privacy level the server is really using.
+  type BrainStatus = { provider?: string; local_model?: string; privacy_level?: string };
+  const [brain, setBrain] = useState<BrainStatus | null>(null);
+  useEffect(() => {
+    fetch('/v1/ultron/status', { headers: authHeaders() })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d) => d && setBrain(d))
+      .catch(() => undefined);
+  }, []);
+
   // Today's top apps from the local tracker, refreshed each minute.
   useEffect(() => {
     const load = () =>
@@ -244,6 +256,10 @@ export function UltronPage() {
   }, []);
   const [now, setNow] = useState(() => new Date());
   const [voices, setVoices] = useState<SpeechSynthesisVoice[]>([]);
+  const [voiceInfo, setVoiceInfo] = useState<UltronVoiceInfo | null>(null);
+  const [testingVoice, setTestingVoice] = useState(false);
+  const voiceErrorRef = useRef('');
+  const gainRef = useRef<GainNode | null>(null);
 
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const logRef = useRef<HTMLDivElement>(null);
@@ -474,7 +490,7 @@ export function UltronPage() {
   }, [go, startRecognition, startRecorder]);
 
   // ----------------------------------------------------------------- speaking
-  const playKokoro = useCallback(async (blob: Blob, runId: number) => {
+  const playLocal = useCallback(async (blob: Blob, runId: number) => {
     const ctx = ctxRef.current ?? new AudioContext();
     ctxRef.current = ctx;
     if (!outAnalyserRef.current) {
@@ -483,17 +499,34 @@ export function UltronPage() {
       out.connect(ctx.destination);
       outAnalyserRef.current = out;
     }
+    if (!gainRef.current) {
+      const gain = ctx.createGain();
+      gain.connect(outAnalyserRef.current!);
+      gainRef.current = gain;
+    }
+    // Volume is a playback control, so changing it never re-synthesizes a reply.
+    gainRef.current.gain.value = Math.max(0, Math.min(1, settingsRef.current.voiceVolume));
+    // Reminders and morning briefs arrive without a user gesture. Resume the
+    // context explicitly and fail clearly if the browser still blocks it, so
+    // the HUD can leave the "Speaking" state instead of hanging forever.
+    if (ctx.state === 'suspended') await ctx.resume();
+    if (ctx.state !== 'running') {
+      throw new Error('Audio is blocked by the browser until you interact with the page.');
+    }
     const buf = await ctx.decodeAudioData(await blob.arrayBuffer());
     if (runId !== runIdRef.current) return;
-    await new Promise<void>((resolve) => {
-      const src = ctx.createBufferSource();
-      src.buffer = buf;
-      src.connect(outAnalyserRef.current!);
-      src.onended = () => resolve();
-      sourceRef.current = src;
-      src.start();
-    });
-    sourceRef.current = null;
+    const src = ctx.createBufferSource();
+    src.buffer = buf;
+    src.connect(gainRef.current!);
+    sourceRef.current = src;
+    try {
+      await new Promise<void>((resolve) => {
+        src.onended = () => resolve();
+        src.start();
+      });
+    } finally {
+      if (sourceRef.current === src) sourceRef.current = null;
+    }
   }, []);
 
   const playBrowser = useCallback(
@@ -504,7 +537,12 @@ export function UltronPage() {
         const s = settingsRef.current;
         const v = pickBrowserVoice(s.browserVoice);
         if (v) u.voice = v;
-        u.rate = s.rate;
+        u.rate = s.voiceSpeed;
+        u.pitch = Math.max(
+          0,
+          Math.min(2, 2 ** ((s.voiceCharacter === 'normal' ? 0 : s.voicePitch) / 12)),
+        );
+        u.volume = Math.max(0, Math.min(1, s.voiceVolume));
         u.onend = u.onerror = () => resolve();
         speechSynthesis.speak(u);
       }),
@@ -525,10 +563,25 @@ export function UltronPage() {
     sourceRef.current = null;
   }, []);
 
+  /** Report a voice failure once per reply. Never substitute another voice. */
+  const reportVoiceError = useCallback(
+    (err: unknown) => {
+      // Talking over Ultron aborts the request and the audio source. That is a
+      // normal interrupt, not a voice failure to put in the transcript.
+      if (isAbortError(err)) return;
+      const message = err instanceof Error ? err.message : String(err);
+      if (!message || voiceErrorRef.current === message) return;
+      voiceErrorRef.current = message;
+      say({ role: 'system', text: `Voice: ${message}` });
+    },
+    [say],
+  );
+
   // ------------------------------------------------------------- conversation
   const respond = useCallback(
     async (text: string) => {
       const runId = ++runIdRef.current;
+      voiceErrorRef.current = '';
       const abort = new AbortController();
       abortRef.current = abort;
       const s = settingsRef.current;
@@ -550,37 +603,36 @@ export function UltronPage() {
       let playing: Promise<void> = Promise.resolve();
       const speak = (sentence: string) => {
         const clean = cleanForSpeech(sentence, s.creator);
-        if (!/[a-z0-9]/i.test(clean)) return;
-        const audio =
-          s.engine === 'kokoro'
-            ? synthesizeSpeech(clean, { voiceId: s.kokoroVoice, speed: s.rate, signal: abort.signal }).catch(() => null)
-            : s.engine === 'ultron'
-              ? ultronSpeech(clean, abort.signal).catch(() => null)
-              : null;
+        if (!/[a-z0-9]/i.test(clean) || !settingsRef.current.speakReplies) return;
+        const request = buildVoiceRequest(voicePrefs(settingsRef.current));
+        // A failed local voice is reported. It never falls back to the browser
+        // or to a cloud service behind the user's back.
+        const audio: Promise<Blob | null> = request
+          ? synthesizeUltronVoice(clean, request, abort.signal).catch((err) => {
+              if (abort.signal.aborted || runId !== runIdRef.current) return null;
+              reportVoiceError(err);
+              return null;
+            })
+          : Promise.resolve(null);
         playing = playing.then(async () => {
           if (runId !== runIdRef.current) return;
           const blob = await audio;
           if (runId !== runIdRef.current) return;
+          if (request && !blob) return;
           if (phaseRef.current !== 'speaking') {
             setStats((st) => ({ ...st, firstWord: performance.now() - t0 }));
             go('speaking');
           }
-          if (s.engine !== 'browser' && blob) await playKokoro(blob, runId);
+          if (blob) await playLocal(blob, runId);
           else await playBrowser(clean, runId);
+        }).catch((err) => {
+          // A decode/play failure must not break the queue or leave the HUD
+          // stuck in "Speaking". Report it and let the next sentence continue.
+          if (!abort.signal.aborted && runId === runIdRef.current) {
+            reportVoiceError(err);
+          }
         });
       };
-
-      const body = { model: s.model, messages, temperature: 0.6, max_tokens: s.replyStyle === 'short' ? 300 : 900 };
-      const routes: Array<[string, object, HeadersInit]> =
-        s.model === LOCAL_MODEL
-          ? [['/v1/chat/completions', body, authHeaders()]]
-          : [
-              // reasoning_effort none: Nemotron otherwise "thinks" silently first
-              // (~1.7s vs 0.6s to first word); every combo model accepts it.
-              ['/omni/v1/chat/completions', { ...body, reasoning_effort: 'none' }, {}],
-              // ponytail: local fallback only if the cloud fails before the first token.
-              ['/v1/chat/completions', { ...body, model: LOCAL_MODEL }, authHeaders()],
-            ];
 
       let full = '';
       let pending = '';
@@ -598,50 +650,45 @@ export function UltronPage() {
           pending = pending.slice(m[0].length);
         }
       };
-      // The brain adds live data, Gmail, PC control, memory and reminders,
-      // streamed so speech starts on the first sentence. If it fails before
-      // answering, we fall back to plain streaming chat below.
-      if (s.model !== LOCAL_MODEL) {
-        try {
-          const r = await fetch('/v1/ultron/reply/stream', {
-            method: 'POST',
-            headers: authHeaders({ 'Content-Type': 'application/json' }),
-            body: JSON.stringify({ conversation_id: 'voice', messages }),
-            signal: abort.signal,
-          });
-          if (!r.ok || !r.body) throw new Error(`brain ${r.status}`);
-          setStats((st) => ({ ...st, served: 'Ultron brain · cloud + live data' }));
-          const reader = r.body.getReader();
-          const dec = new TextDecoder();
-          for (;;) {
-            const { done, value } = await reader.read();
-            if (done) break;
-            feed(dec.decode(value, { stream: true }));
-          }
-        } catch {
-          if (runId !== runIdRef.current) return;
+      // The brain adds live data, memory, reminders and the tool policy,
+      // streamed so speech starts on the first sentence. It is the only chat
+      // route: cloud mode is the server's decision (ULTRON_PROVIDER), so the
+      // browser never calls the cloud gateway or the framework chat route.
+      try {
+        const r = await fetch('/v1/ultron/reply/stream', {
+          method: 'POST',
+          headers: authHeaders({ 'Content-Type': 'application/json' }),
+          body: JSON.stringify({ conversation_id: 'voice', messages }),
+          signal: abort.signal,
+        });
+        if (!r.ok || !r.body) throw new Error(`brain ${r.status}`);
+        setStats((st) => ({ ...st, served: 'Ultron brain' }));
+        const reader = r.body.getReader();
+        const dec = new TextDecoder();
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          feed(dec.decode(value, { stream: true }));
         }
-      }
-      for (const [url, req, headers] of full ? [] : routes) {
-        try {
-          for await (const { delta, model } of streamTokens(url, req, abort.signal, headers)) {
-            if (!full) setStats((st) => ({ ...st, served: model || (req as { model: string }).model }));
-            feed(delta);
-          }
-          break;
-        } catch (e) {
-          if (runId !== runIdRef.current) return;
-          if (full) break; // never splice a reply from two models
-          // Insert the notice above the (still empty) reply line that deltas fill.
-          const note: Line = { role: 'system', text: `Cloud unavailable, using local model (${(e as Error).message}).` };
-          setLog((l) => [...l.slice(0, -1), note, l[l.length - 1]]);
-        }
+      } catch (e) {
+        if (runId !== runIdRef.current) return;
+        // Insert the notice above the (still empty) reply line that deltas fill.
+        const note: Line = {
+          role: 'system',
+          text: `The brain did not answer (${e instanceof Error ? e.message : String(e)}).`,
+        };
+        setLog((l) => [...l.slice(0, -1), note, l[l.length - 1]]);
       }
       if (!full && runId === runIdRef.current) {
-        setLog((l) => [...l.slice(0, -1), { role: 'system', text: 'No model answered. Check OmniRoute and Ollama.' }]);
+        setLog((l) => [...l.slice(0, -1), { role: 'system', text: 'No model answered. Check that Ollama is running and the model is pulled.' }]);
       }
       speak(pending);
-      await playing;
+      try {
+        await playing;
+      } catch (err) {
+        // Defensive: the queue already catches, but never skip resume().
+        reportVoiceError(err);
+      }
 
       if (runId !== runIdRef.current) return;
       // History goes back to the cloud, so store it without the creator's name.
@@ -652,7 +699,7 @@ export function UltronPage() {
       abortRef.current = null;
       resume();
     },
-    [go, playBrowser, playKokoro, resume, say],
+    [go, playBrowser, playLocal, reportVoiceError, resume, say],
   );
 
   /** Speak a server event (fired reminder, morning brief) without asking the model. */
@@ -663,21 +710,31 @@ export function UltronPage() {
       const shown = cleanForSpeech(text, s.creator);
       say({ role: 'ultron', text: shown });
       spokenRef.current = shown;
-      go('speaking');
-      for (const part of shown.match(/[^.!?…]+[.!?…]*\s*/g) || [shown]) {
-        if (runId !== runIdRef.current) return;
-        if (s.engine !== 'browser') {
-          const blob = await (s.engine === 'ultron'
-            ? ultronSpeech(part)
-            : synthesizeSpeech(part, { voiceId: s.kokoroVoice, speed: s.rate })).catch(() => null);
-          if (blob) await playKokoro(blob, runId);
-          else await playBrowser(part, runId);
-        } else await playBrowser(part, runId);
+      voiceErrorRef.current = '';
+      if (settingsRef.current.speakReplies) {
+        go('speaking');
+        const request = buildVoiceRequest(voicePrefs(settingsRef.current));
+        for (const part of shown.match(/[^.!?…]+[.!?…]*\s*/g) || [shown]) {
+          if (runId !== runIdRef.current) return;
+          if (!request) {
+            await playBrowser(part, runId);
+            continue;
+          }
+          try {
+            const blob = await synthesizeUltronVoice(part, request);
+            if (runId !== runIdRef.current) return;
+            await playLocal(blob, runId);
+          } catch (err) {
+            // Report the problem; do not switch to another voice silently.
+            if (!isAbortError(err)) reportVoiceError(err);
+            break;
+          }
+        }
       }
       spokeAtRef.current = Date.now();
       if (runId === runIdRef.current) resume();
     },
-    [go, playBrowser, playKokoro, resume, say],
+    [go, playBrowser, playLocal, reportVoiceError, resume, say],
   );
 
   // Reminders and the morning brief. While this page is listening it speaks
@@ -788,6 +845,32 @@ export function UltronPage() {
     go('idle');
   }, [go, interrupt, stopMic]);
 
+  /** Read one sample sentence with the current settings, without the model. */
+  const testVoice = useCallback(async () => {
+    const s = settingsRef.current;
+    interrupt();
+    const runId = ++runIdRef.current;
+    voiceErrorRef.current = '';
+    setTestingVoice(true);
+    go('speaking');
+    try {
+      const sample = 'I am Ultron. All systems are online.';
+      if (s.voiceProvider === 'browser') {
+        await playBrowser(sample, runId);
+      } else {
+        const request = buildVoiceRequest(voicePrefs(s));
+        const blob = await synthesizeUltronVoice(sample, request!);
+        if (runId !== runIdRef.current) return;
+        await playLocal(blob, runId);
+      }
+    } catch (err) {
+      reportVoiceError(err);
+    } finally {
+      setTestingVoice(false);
+      if (runId === runIdRef.current) resume();
+    }
+  }, [go, interrupt, playBrowser, playLocal, reportVoiceError, resume]);
+
   /** Core / Space: start listening, stop listening, or interrupt a reply. */
   const onCore = useCallback(() => {
     const p = phaseRef.current;
@@ -839,6 +922,36 @@ export function UltronPage() {
       speechSynthesis.removeEventListener('voiceschanged', loadVoices);
     };
   }, []);
+
+  // Installed local voices and their availability. Read-only; no cloud entry.
+  useEffect(() => {
+    const abort = new AbortController();
+    fetchUltronVoiceInfo(abort.signal)
+      .then(setVoiceInfo)
+      .catch(() => {
+        if (!abort.signal.aborted) setVoiceInfo(null);
+      });
+    return () => abort.abort();
+  }, []);
+
+  // On a fresh profile, use the server's installed default voice. Once the user
+  // picks a voice, that saved choice wins and this never overrides it.
+  useEffect(() => {
+    if (!voiceInfo) return;
+    const piper = voiceInfo.providers.find((p) => p.id === 'piper');
+    const preferred = voiceInfo.default;
+    if (preferred.provider !== 'piper' || !piper?.available) return;
+    setSettings((s) => {
+      if (s.voicePinned || s.voiceProvider === 'browser' || s.voice === preferred.voice) return s;
+      const next = { ...s, voice: preferred.voice };
+      try {
+        localStorage.setItem('ultron.settings', JSON.stringify(next));
+      } catch {
+        /* private mode: settings just don't persist */
+      }
+      return next;
+    });
+  }, [voiceInfo]);
 
   useEffect(() => {
     logRef.current?.scrollTo({ top: logRef.current.scrollHeight });
@@ -922,6 +1035,21 @@ export function UltronPage() {
   // ------------------------------------------------------------------- view
   const accent = ACCENTS[settings.accent].c;
   const listening = !!streamRef.current && phase !== 'idle';
+  const selectedProvider = voiceInfo?.providers.find((p) => p.id === settings.voiceProvider);
+  const piperVoices = voiceInfo?.providers.find((p) => p.id === 'piper')?.voices ?? [];
+  const piperOptions =
+    !settings.voice || piperVoices.includes(settings.voice)
+      ? piperVoices
+      : [settings.voice, ...piperVoices];
+  const voiceMissing =
+    settings.voiceProvider === 'piper' &&
+    !!settings.voice &&
+    piperVoices.length > 0 &&
+    !piperVoices.includes(settings.voice);
+  const providerUnavailable =
+    (settings.voiceProvider !== 'browser' && selectedProvider
+      ? !selectedProvider.available
+      : false) || voiceMissing;
   const statusText = {
     idle: 'Standby',
     listening:
@@ -1007,7 +1135,11 @@ export function UltronPage() {
           <h2>System</h2>
           <dl>
             <dt>Brain</dt>
-            <dd>{settings.model === 'ultron-free' ? 'Cloud · auto-fallback' : 'Local only'}</dd>
+            <dd title={brain?.privacy_level ? `privacy: ${brain.privacy_level}` : undefined}>
+              {brain
+                ? `${brain.provider === 'cloud' ? 'Cloud' : brain.provider === 'auto' ? 'Auto' : 'Local'} · ${brain.local_model ?? 'Ollama'}`
+                : '—'}
+            </dd>
             <dt>Answered by</dt>
             <dd title={stats.served}>{stats.served}</dd>
             <dt>First word</dt>
@@ -1015,7 +1147,15 @@ export function UltronPage() {
             <dt>Ears</dt>
             <dd>{settings.ears === 'browser' ? `Browser · ${settings.lang}` : 'Whisper · local'}</dd>
             <dt>Voice</dt>
-            <dd>{settings.engine === 'ultron' ? 'Ultron' : settings.engine === 'browser' ? pickBrowserVoice(settings.browserVoice)?.name.replace(/^Microsoft /, '') || 'Browser' : `Kokoro · ${settings.kokoroVoice}`}</dd>
+            <dd>
+              {settings.voiceProvider === 'browser'
+                ? pickBrowserVoice(settings.browserVoice)?.name.replace(/^Microsoft /, '') || 'Browser'
+                : settings.voiceProvider === 'piper'
+                  ? `Piper · ${settings.voice}`
+                  : `Kokoro · ${settings.kokoroVoice}`}
+              {!settings.speakReplies ? ' · off' : ''}
+              {settings.voiceCharacter === 'normal' ? ' · normal' : ''}
+            </dd>
             <dt>Wake word</dt>
             <dd>{settings.wakeWord ? 'First question only' : 'Off'}</dd>
           </dl>
@@ -1120,13 +1260,10 @@ export function UltronPage() {
               </div>
             </fieldset>
 
-            <label>
-              Brain
-              <select value={settings.model} onChange={(e) => update({ model: e.target.value as Settings['model'] })}>
-                <option value="ultron-free">Cloud first (fast, free, auto-fallback)</option>
-                <option value="qwen3.5:2b">Local only (private, slower)</option>
-              </select>
-            </label>
+            <p className="jv-hint">
+              Brain is set by the server, not here: <code>ULTRON_PROVIDER=local</code> (default) or
+              <code> cloud</code>, plus <code>ULTRON_LOCAL_MODEL</code>. Restart the API server after a change.
+            </p>
 
             <label>
               Speech recognition
@@ -1148,14 +1285,26 @@ export function UltronPage() {
 
             <label>
               Voice engine
-              <select value={settings.engine} onChange={(e) => update({ engine: e.target.value as Settings['engine'] })}>
-                <option value="ultron">Ultron (deep, metallic)</option>
-                <option value="browser">Instant (browser neural voices)</option>
-                <option value="kokoro">Kokoro (local, ~3 s per sentence)</option>
+              <select value={settings.voiceProvider} onChange={(e) => update({ voiceProvider: e.target.value as VoiceProvider })}>
+                <option value="piper">Piper — local neural, fast on CPU</option>
+                <option value="kokoro">Kokoro — local neural (needs the voice extra)</option>
+                <option value="browser">System voice — the browser's OS voice</option>
               </select>
             </label>
 
-            {settings.engine === 'browser' ? (
+            {settings.voiceProvider !== 'browser' && selectedProvider && !selectedProvider.available && (
+              <p className="jv-hint">
+                {selectedProvider.reason} {selectedProvider.hint}
+              </p>
+            )}
+
+            {settings.voiceProvider === 'piper' && voiceMissing && (
+              <p className="jv-hint">
+                “{settings.voice}” is not installed. Pick an installed voice, or download it.
+              </p>
+            )}
+
+            {settings.voiceProvider === 'browser' ? (
               <label>
                 Voice
                 <select value={settings.browserVoice} onChange={(e) => update({ browserVoice: e.target.value })}>
@@ -1169,7 +1318,7 @@ export function UltronPage() {
                     ))}
                 </select>
               </label>
-            ) : (
+            ) : settings.voiceProvider === 'kokoro' ? (
               <label>
                 Voice
                 <select value={settings.kokoroVoice} onChange={(e) => update({ kokoroVoice: e.target.value })}>
@@ -1180,12 +1329,75 @@ export function UltronPage() {
                   ))}
                 </select>
               </label>
+            ) : (
+              <label>
+                Voice
+                <select value={settings.voice} onChange={(e) => update({ voice: e.target.value, voicePinned: true })}>
+                  {piperOptions.length === 0 && <option value={settings.voice}>{settings.voice}</option>}
+                  {piperOptions.map((id) => (
+                    <option key={id} value={id}>
+                      {voiceLabel(id)}
+                    </option>
+                  ))}
+                </select>
+              </label>
             )}
 
             <label>
-              Speaking speed <output>{settings.rate.toFixed(2)}×</output>
-              <input type="range" min="0.7" max="1.5" step="0.05" value={settings.rate} onChange={(e) => update({ rate: Number(e.target.value) })} />
+              Voice character
+              <select
+                value={settings.voiceCharacter}
+                onChange={(e) => update({ voiceCharacter: e.target.value as VoiceCharacter })}
+              >
+                <option value="ultron">Ultron — deep, metallic, deliberate</option>
+                <option value="normal">Normal — clean voice</option>
+              </select>
             </label>
+
+            <label>
+              Speaking speed <output>{settings.voiceSpeed.toFixed(2)}×</output>
+              <input type="range" min="0.6" max="1.8" step="0.05" value={settings.voiceSpeed} onChange={(e) => update({ voiceSpeed: Number(e.target.value) })} />
+            </label>
+
+            {settings.voiceCharacter === 'ultron' ? (
+              <>
+                <label>
+                  Pitch <output>{settings.voicePitch > 0 ? '+' : ''}{settings.voicePitch.toFixed(1)} st</output>
+                  <input type="range" min="-4" max="2" step="0.5" value={settings.voicePitch} onChange={(e) => update({ voicePitch: Number(e.target.value) })} />
+                </label>
+
+                <label>
+                  Effect intensity <output>{Math.round(settings.voiceEffects * 100)}%</output>
+                  <input type="range" min="0" max="1" step="0.05" value={settings.voiceEffects} onChange={(e) => update({ voiceEffects: Number(e.target.value) })} />
+                </label>
+
+                <label>
+                  Reverb <output>{Math.round(settings.voiceReverb * 100)}%</output>
+                  <input type="range" min="0" max="0.5" step="0.05" value={settings.voiceReverb} onChange={(e) => update({ voiceReverb: Number(e.target.value) })} />
+                </label>
+              </>
+            ) : (
+              <p className="jv-hint">Normal keeps the clean voice. Speed and volume still apply.</p>
+            )}
+
+            <label>
+              Volume <output>{Math.round(settings.voiceVolume * 100)}%</output>
+              <input type="range" min="0" max="1" step="0.05" value={settings.voiceVolume} onChange={(e) => update({ voiceVolume: Number(e.target.value) })} />
+            </label>
+
+            <label className="jv-check">
+              <input type="checkbox" checked={settings.speakReplies} onChange={(e) => update({ speakReplies: e.target.checked })} />
+              Speak replies aloud
+            </label>
+
+            <button
+              type="button"
+              className="jv-test"
+              onClick={() => void testVoice()}
+              disabled={testingVoice || providerUnavailable}
+            >
+              {testingVoice ? 'Testing…' : 'Test voice'}
+            </button>
 
             <label>
               Replies
@@ -1336,6 +1548,9 @@ const CSS = `
 .jv-swatches button.on{border-color:#fff}
 .jv-reset{height:44px;border:1px solid var(--line);border-radius:10px;background:transparent;color:var(--muted);cursor:pointer}
 .jv-reset:hover{color:var(--text);border-color:var(--acc)}
+.jv-test{height:44px;border:1px solid var(--acc);border-radius:10px;background:color-mix(in srgb,var(--acc) 16%,transparent);color:var(--text);cursor:pointer;font:600 13px/1 "Cascadia Mono",Consolas,monospace;letter-spacing:.14em;text-transform:uppercase;transition:background .2s,opacity .2s}
+.jv-test:hover:not(:disabled){background:color-mix(in srgb,var(--acc) 28%,transparent)}
+.jv-test:disabled{opacity:.45;cursor:default}
 .sr-only{position:absolute;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0)}
 @keyframes jv-rot{to{transform:rotate(360deg)}}
 @keyframes jv-blink{50%{opacity:.35}}

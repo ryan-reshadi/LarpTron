@@ -15,6 +15,12 @@ from ultron.speech.elevenlabs_tts import ElevenLabsTTSBackend
 _KEY = "sk_" + "a" * 48
 
 
+@pytest.fixture(autouse=True)
+def _allow_cloud_tts(monkeypatch):
+    """These are explicit cloud-backend tests, so opt in for each one."""
+    monkeypatch.setenv("ULTRON_ALLOW_CLOUD_TTS", "1")
+
+
 @pytest.mark.parametrize("source", ["argument", "environment"])
 def test_key_whitespace_is_normalized_before_request(monkeypatch, source):
     monkeypatch.delenv("ELEVENLABS_API_KEY", raising=False)

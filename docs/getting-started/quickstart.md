@@ -62,7 +62,7 @@ Ultron is a modular AI assistant framework. Here's what developers build with it
     ```bash
     cp configs/ultron/examples/morning-digest-mac.toml ~/.openjarvis/config.toml
     ultron connect gdrive       # one OAuth flow for Gmail, Calendar, Tasks
-    CARTESIA_API_KEY="..." ultron digest --fresh
+    ultron digest --fresh       # local Piper voice; no key
     # Plays a spoken daily briefing with your email, calendar, health, and news
     ```
 

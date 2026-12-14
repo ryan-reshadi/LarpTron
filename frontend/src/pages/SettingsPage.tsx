@@ -294,7 +294,13 @@ export function SettingsPage() {
   const serverInfo = useAppStore((s) => s.serverInfo);
   const [healthy, setHealthy] = useState<boolean | null>(null);
   const [speechBackendAvailable, setSpeechBackendAvailable] = useState<boolean | null>(null);
-  const [ttsBackend, setTtsBackend] = useState<{ available: boolean; backend?: string; voice_id?: string } | null>(null);
+  const [ttsBackend, setTtsBackend] = useState<{
+    available: boolean;
+    backend?: string;
+    voice_id?: string;
+    reason?: string;
+    cloud?: boolean;
+  } | null>(null);
   const [saved, setSaved] = useState(false);
 
   const [autoUpdateEnabled, setAutoUpdateEnabled] = useState(() => !isAutoUpdateDisabled());
@@ -871,11 +877,21 @@ export function SettingsPage() {
                 />
                 <span className="text-xs" style={{ color: 'var(--color-text-secondary)' }}>
                   {ttsBackend === null ? 'Checking...'
-                    : ttsBackend.available ? `${ttsBackend.backend}${ttsBackend.voice_id ? ` / ${ttsBackend.voice_id}` : ''}`
-                    : 'Not configured'}
+                    : ttsBackend.available
+                      ? `${ttsBackend.backend}${ttsBackend.voice_id ? ` / ${ttsBackend.voice_id}` : ''}${ttsBackend.cloud ? ' (cloud voice)' : ''}`
+                      : 'Unavailable'}
                 </span>
               </div>
             </SettingRow>
+            {ttsBackend && !ttsBackend.available && ttsBackend.reason && (
+              <div
+                role="status"
+                className="text-xs mt-1 px-1 break-words"
+                style={{ color: 'var(--color-text-tertiary)' }}
+              >
+                {ttsBackend.reason}
+              </div>
+            )}
             <SettingRow label="Backend status" description="Requires Whisper, Deepgram, or another speech backend">
               <div className="flex items-center gap-2">
                 <span

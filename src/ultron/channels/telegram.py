@@ -307,7 +307,7 @@ class TelegramChannel(BaseChannel):
             spoken = re.sub(r"[*_#`>~]|\[(.*?)\]\(.*?\)", r"\1", content).strip()
             try:  # Ultron's voice (online Edge voice + metallic effect)
                 samples, rate = ultron_voice.synth(spoken)
-            except Exception:  # offline: local Kokoro with the same effect
+            except Exception:  # offline: local registry (Piper by default)
                 speech = load_config().speech
                 self._tts = self._tts or get_tts_backend(speech.tts_backend)
                 if self._tts is None:

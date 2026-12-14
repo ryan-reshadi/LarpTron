@@ -1,6 +1,7 @@
 import type { ModelInfo, SavingsData, ServerInfo } from '../types';
 import { serializeToolCallArguments } from './tool-call';
 import { timeZoneHeaders } from './timezone';
+import type { UltronVoiceRequest } from './voice';
 
 // ---------------------------------------------------------------------------
 // Supabase config
@@ -400,6 +401,8 @@ export interface TtsHealth {
   voice_id?: string;
   speed?: number;
   reason?: string;
+  cloud_allowed?: boolean;
+  cloud?: boolean;
 }
 
 export async function synthesizeSpeech(
@@ -429,6 +432,61 @@ export async function fetchTtsHealth(): Promise<TtsHealth> {
   const res = await apiFetch(`/v1/speech/tts/health`);
   if (!res.ok) return { available: false };
   return res.json();
+}
+
+// ---- Ultron local voice (Piper/Kokoro, never cloud) ----
+
+export interface UltronVoiceProviderInfo {
+  id: string;
+  label: string;
+  available: boolean;
+  reason: string;
+  hint: string;
+  voices: string[];
+  default_voice: string;
+}
+
+export interface UltronVoiceInfo {
+  default: {
+    provider: string;
+    voice: string;
+    speed: number;
+    pitch: number;
+    effects: number;
+    reverb: number;
+  };
+  model_dir: string;
+  providers: UltronVoiceProviderInfo[];
+}
+
+export async function fetchUltronVoiceInfo(signal?: AbortSignal): Promise<UltronVoiceInfo> {
+  const res = await apiFetch('/v1/ultron/voice/info', { signal });
+  if (!res.ok) throw new Error(`Voice info failed: ${res.status}`);
+  return res.json();
+}
+
+export async function synthesizeUltronVoice(
+  text: string,
+  request: UltronVoiceRequest,
+  signal?: AbortSignal,
+): Promise<Blob> {
+  const res = await apiFetch('/v1/ultron/speak', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ text: text.slice(0, 1500), ...request }),
+    signal,
+  });
+  if (!res.ok) {
+    let detail = '';
+    try {
+      const body = await res.json();
+      detail = typeof body.detail === 'string' ? body.detail : '';
+    } catch {
+      // Keep the status-only message below when the body is not JSON.
+    }
+    throw new Error(detail || `Voice synthesis failed: ${res.status}`);
+  }
+  return res.blob();
 }
 
 export async function fetchSpeechHealth(): Promise<SpeechHealth> {

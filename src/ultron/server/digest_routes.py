@@ -54,6 +54,7 @@ def create_digest_router(*, db_path: str = "") -> APIRouter:
             "audio_available": (
                 artifact.audio_path.exists() if artifact.audio_path.name else False
             ),
+            **({"audio_error": artifact.audio_error} if artifact.audio_error else {}),
         }
 
     @router.get("/audio")

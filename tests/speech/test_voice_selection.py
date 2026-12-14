@@ -12,6 +12,7 @@ from dataclasses import dataclass
 import pytest
 
 from ultron.cli._voice_chat import _BACKEND_DEFAULT_VOICE, VoiceSession
+from ultron.speech.cloud_policy import ENV_VAR
 
 
 @dataclass
@@ -33,6 +34,98 @@ class _Backend:
 
 def _session(**kwargs) -> VoiceSession:
     return VoiceSession(config=_Config(speech=_Speech(**kwargs)))
+
+
+def test_default_backend_is_local_piper(monkeypatch):
+    from types import SimpleNamespace
+
+    import ultron.speech  # noqa: F401
+    from ultron.core.config import SpeechConfig
+    from ultron.core.registry import TTSRegistry
+
+    checked = []
+
+    class Healthy(_Backend):
+        def health(self):
+            checked.append(self.backend_id)
+            return True
+
+    monkeypatch.setattr(TTSRegistry, "contains", lambda key: True)
+    monkeypatch.setattr(TTSRegistry, "get", lambda key: lambda: Healthy(key))
+    session = VoiceSession(config=SimpleNamespace(speech=SpeechConfig()))
+
+    selected = session.get_tts_backend()
+
+    assert selected.backend_id == "piper"
+    assert checked == ["piper"]
+
+
+def test_cloud_without_opt_in_raises(monkeypatch):
+    from ultron.speech.cloud_policy import CloudTTSDisabled
+
+    monkeypatch.delenv(ENV_VAR, raising=False)
+    session = _session(tts_backend="openai_tts", voice_id="")
+
+    with pytest.raises(CloudTTSDisabled, match=ENV_VAR):
+        session.get_tts_backend()
+
+
+def test_speak_reports_cloud_disabled_and_plays_nothing(monkeypatch):
+    from ultron.cli._voice_chat import speak
+
+    monkeypatch.delenv(ENV_VAR, raising=False)
+    printed = []
+    played = []
+    monkeypatch.setattr(
+        "ultron.speech.voice_io.play_wav",
+        lambda audio, **kwargs: played.append(audio),
+    )
+
+    class Console:
+        def print(self, message):
+            printed.append(str(message))
+
+    speak("This must not be spoken.", Console(), _session(tts_backend="openai_tts"))
+
+    assert any(ENV_VAR in line for line in printed)
+    assert played == []
+
+
+def test_cached_cloud_backend_is_rechecked_when_opt_in_disappears(monkeypatch):
+    import ultron.speech  # noqa: F401
+    from ultron.core.registry import TTSRegistry
+    from ultron.speech.cloud_policy import CloudTTSDisabled
+
+    class Healthy(_Backend):
+        def health(self):
+            return True
+
+    monkeypatch.setenv(ENV_VAR, "1")
+    monkeypatch.setattr(TTSRegistry, "contains", lambda key: True)
+    monkeypatch.setattr(TTSRegistry, "get", lambda key: lambda: Healthy(key))
+    session = _session(tts_backend="openai_tts", voice_id="nova")
+    assert session.get_tts_backend().backend_id == "openai_tts"
+
+    monkeypatch.delenv(ENV_VAR)
+    with pytest.raises(CloudTTSDisabled, match=ENV_VAR):
+        session.get_tts_backend()
+
+
+def test_cloud_with_opt_in_can_be_selected(monkeypatch):
+    import ultron.speech  # noqa: F401
+    from ultron.core.registry import TTSRegistry
+
+    monkeypatch.setenv(ENV_VAR, "1")
+
+    class Healthy(_Backend):
+        def health(self):
+            return True
+
+    monkeypatch.setattr(TTSRegistry, "contains", lambda key: True)
+    monkeypatch.setattr(TTSRegistry, "get", lambda key: lambda: Healthy(key))
+    session = _session(tts_backend="openai_tts", voice_id="nova")
+
+    assert session.get_tts_backend().backend_id == "openai_tts"
 
 
 def test_configured_voice_used_for_its_own_backend():
@@ -86,6 +179,8 @@ def test_configured_backend_is_tried_before_healthy_fallbacks(monkeypatch, prefe
     import ultron.speech  # noqa: F401
     from ultron.core.registry import TTSRegistry
 
+    monkeypatch.setenv("ULTRON_ALLOW_CLOUD_TTS", "1")
+
     checked = []
 
     class HealthyBackend(_Backend):
@@ -111,6 +206,8 @@ def test_synthesis_failure_falls_back_without_retrying_or_leaking_voice(monkeypa
     from ultron.core.registry import TTSRegistry
     from ultron.speech.tts import TTSResult
 
+    monkeypatch.setenv("ULTRON_ALLOW_CLOUD_TTS", "1")
+
     checked, spoken, played = [], [], []
 
     class Backend(_Backend):
@@ -119,7 +216,7 @@ def test_synthesis_failure_falls_back_without_retrying_or_leaking_voice(monkeypa
             return True
 
         def synthesize(self, text, **kwargs):
-            spoken.append((self.backend_id, kwargs["voice_id"]))
+            spoken.append((self.backend_id, kwargs.get("voice_id", "")))
             if self.backend_id == "openai_tts":
                 raise RuntimeError("provider unavailable")
             return TTSResult(audio=b"wav", sample_rate=24000, format="wav")
@@ -139,10 +236,10 @@ def test_synthesis_failure_falls_back_without_retrying_or_leaking_voice(monkeypa
     speak("First reply", Console(), session)
     speak("Second reply", Console(), session)
 
-    assert checked == ["openai_tts", "kokoro"]
+    assert checked == ["openai_tts", "piper"]
     assert spoken == [
         ("openai_tts", "nova"),
-        ("kokoro", "bm_george"),
-        ("kokoro", "bm_george"),
+        ("piper", ""),
+        ("piper", ""),
     ]
     assert played == [b"wav", b"wav"]

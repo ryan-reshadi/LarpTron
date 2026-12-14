@@ -33,6 +33,23 @@ _HOST_MAP: Dict[str, str | None] = {
 }
 
 
+# Engines that route to cloud providers. They are not probed unless the user
+# asked for cloud inference, so the default local install never opens a
+# connection to the cloud gateway (not even a health check).
+_CLOUD_ENGINES = {"cloud", "omniroute"}
+
+
+def _cloud_probe_allowed() -> bool:
+    """True only when ULTRON_PROVIDER asks for cloud inference.
+
+    The provider module owns the names, so this cannot drift from the routing
+    decision. The import is lazy: the server layer imports this engine package.
+    """
+    from ultron.server.ultron_provider import provider
+
+    return provider() != "local"
+
+
 def _make_engine(key: str, config: UltronConfig) -> InferenceEngine:
     """Instantiate a registered engine with the appropriate config host."""
     cls = EngineRegistry.get(key)
@@ -119,11 +136,19 @@ def _maybe_register_mining_sidecar_engine() -> None:
     EngineRegistry.register_value("vllm-pearl-mining", _cls)
 
 
-def discover_engines(config: UltronConfig) -> List[Tuple[str, InferenceEngine]]:
+def discover_engines(
+    config: UltronConfig, include_cloud: bool | None = None
+) -> List[Tuple[str, InferenceEngine]]:
     """Probe registered engines and return ``[(key, instance)]`` for healthy ones.
+
+    Cloud engines are skipped unless ``ULTRON_PROVIDER`` asks for cloud, or
+    ``include_cloud`` is true. The second case is for ``get_engine``, whose
+    documented fallback may cross the local/cloud boundary; pass it explicitly
+    so a plain discovery (the startup path) stays local.
 
     Results are sorted with the config default engine first.
     """
+    allow_cloud = _cloud_probe_allowed() if include_cloud is None else include_cloud
     _maybe_register_mining_sidecar_engine()
 
     # Probe engines concurrently: each health() does a blocking network
@@ -135,8 +160,17 @@ def discover_engines(config: UltronConfig) -> List[Tuple[str, InferenceEngine]]:
     keys = list(EngineRegistry.keys())
 
     def _probe(key: str) -> Tuple[str, InferenceEngine] | None:
+        if key in _CLOUD_ENGINES and not allow_cloud:
+            logger.debug("Skipping cloud engine %r: ULTRON_PROVIDER is local", key)
+            return None
         try:
             engine = _make_engine(key, config)
+            # NIM/cloud engines report is_cloud=True (NIM's default host is
+            # NVIDIA's API). Their health() makes a real HTTPS request, so a
+            # local-first start must not touch them.
+            if getattr(engine, "is_cloud", False) and not allow_cloud:
+                logger.debug("Skipping cloud engine %r: ULTRON_PROVIDER is local", key)
+                return None
             if engine.health():
                 return (key, engine)
         except Exception as exc:
@@ -177,12 +211,18 @@ def get_engine(
     config: UltronConfig,
     engine_key: str | None = None,
     model: str | None = None,
+    *,
+    allow_cloud_fallback: bool = True,
 ) -> Tuple[str, InferenceEngine] | None:
     """Get a specific engine by key, or the default with a named fallback.
 
     An explicit ``engine_key`` is authoritative and is never silently
     substituted. Default-engine fallback prefers the same local/cloud class
     and logs the selected replacement.
+
+    ``allow_cloud_fallback=False`` keeps the fallback inside the local class.
+    Callers that must not touch a cloud engine (``ultron serve`` in local mode)
+    pass it so a down default engine cannot cause a cloud probe.
 
     When *model* is given, an engine is selected only if it can actually
     serve that model (``engine.can_serve(model)``). This stops the cloud
@@ -230,7 +270,9 @@ def get_engine(
 
     candidates = [
         (key, engine)
-        for key, engine in discover_engines(config)
+        for key, engine in discover_engines(
+            config, include_cloud=allow_cloud_fallback
+        )
         if key != default_key and (model is None or engine.can_serve(model))
     ]
     if not candidates:

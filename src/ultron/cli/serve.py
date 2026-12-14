@@ -265,7 +265,16 @@ def serve(
     selection_model = (
         model_name or config.server.model or config.intelligence.default_model or None
     )
-    resolved = get_engine(config, engine_key, model=selection_model)
+    # Local mode must not reach a cloud engine, even when the default engine is
+    # down and get_engine would normally fall back across the boundary.
+    from ultron.server.ultron_provider import provider as _provider_mode
+
+    resolved = get_engine(
+        config,
+        engine_key,
+        model=selection_model,
+        allow_cloud_fallback=_provider_mode() != "local",
+    )
     if resolved is None:
         console.print(
             "[red bold]No inference engine available.[/red bold]\n\n"

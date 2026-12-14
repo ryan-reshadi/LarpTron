@@ -14,6 +14,9 @@ describe('read-aloud feedback', () => {
   it('shows a playback error beside the message that failed', () => {
     vi.mocked(useTts).mockReturnValue({
       available: true,
+      backend: 'piper',
+      cloud: false,
+      reason: null,
       state: 'idle',
       speakingId: null,
       error: 'Playback failed',

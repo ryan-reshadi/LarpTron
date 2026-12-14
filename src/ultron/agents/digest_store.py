@@ -25,6 +25,8 @@ class DigestArtifact:
     voice_used: str
     quality_score: float = 0.0
     evaluator_feedback: str = ""
+    # Why audio was not produced, if TTS failed.  Empty on success.
+    audio_error: str = ""
 
 
 class DigestStore:
@@ -48,7 +50,8 @@ class DigestStore:
                 model_used TEXT NOT NULL,
                 voice_used TEXT NOT NULL,
                 quality_score REAL NOT NULL DEFAULT 0.0,
-                evaluator_feedback TEXT NOT NULL DEFAULT ''
+                evaluator_feedback TEXT NOT NULL DEFAULT '',
+                audio_error TEXT NOT NULL DEFAULT ''
             )
             """
         )
@@ -70,6 +73,11 @@ class DigestStore:
                 "ALTER TABLE digests"
                 " ADD COLUMN evaluator_feedback TEXT NOT NULL DEFAULT ''"
             )
+        if "audio_error" not in existing:
+            self._conn.execute(
+                "ALTER TABLE digests"
+                " ADD COLUMN audio_error TEXT NOT NULL DEFAULT ''"
+            )
 
     def save(self, artifact: DigestArtifact) -> None:
         """Save a digest artifact."""
@@ -78,8 +86,8 @@ class DigestStore:
             INSERT INTO digests
                 (text, audio_path, sections, sources_used,
                  generated_at, model_used, voice_used,
-                 quality_score, evaluator_feedback)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                 quality_score, evaluator_feedback, audio_error)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 artifact.text,
@@ -91,6 +99,7 @@ class DigestStore:
                 artifact.voice_used,
                 artifact.quality_score,
                 artifact.evaluator_feedback,
+                artifact.audio_error,
             ),
         )
         self._conn.commit()
@@ -106,6 +115,7 @@ class DigestStore:
             voice_used=row[6],
             quality_score=row[7] if len(row) > 7 else 0.0,
             evaluator_feedback=row[8] if len(row) > 8 else "",
+            audio_error=row[9] if len(row) > 9 else "",
         )
 
     def get_latest(self) -> Optional[DigestArtifact]:
@@ -113,7 +123,7 @@ class DigestStore:
         row = self._conn.execute(
             "SELECT text, audio_path, sections, sources_used,"
             " generated_at, model_used, voice_used,"
-            " quality_score, evaluator_feedback"
+            " quality_score, evaluator_feedback, audio_error"
             " FROM digests ORDER BY id DESC LIMIT 1"
         ).fetchone()
         if row is None:
@@ -132,7 +142,7 @@ class DigestStore:
         row = self._conn.execute(
             "SELECT text, audio_path, sections, sources_used,"
             " generated_at, model_used, voice_used,"
-            " quality_score, evaluator_feedback"
+            " quality_score, evaluator_feedback, audio_error"
             " FROM digests WHERE generated_at LIKE ? ORDER BY id DESC LIMIT 1",
             (f"{today}%",),
         ).fetchone()
@@ -145,7 +155,7 @@ class DigestStore:
         rows = self._conn.execute(
             "SELECT text, audio_path, sections, sources_used,"
             " generated_at, model_used, voice_used,"
-            " quality_score, evaluator_feedback"
+            " quality_score, evaluator_feedback, audio_error"
             " FROM digests ORDER BY id DESC LIMIT ?",
             (limit,),
         ).fetchall()
