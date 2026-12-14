@@ -1346,6 +1346,40 @@ class OrchestratorStore:
         return [self._change_row(row) for row in rows]
 
     # -- audit ----------------------------------------------------------
+    def record_checkpoint(
+        self, mission_id: str, stage: str, data: Mapping[str, Any] | None = None
+    ) -> dict[str, Any]:
+        """Persist a named boundary in a mission's life.
+
+        Checkpoints are durable on purpose: after a crash the last one shows
+        what was already done, and nothing before it is repeated blindly.
+        """
+        mission = self.get_mission(mission_id)
+        if mission is None:
+            raise NotFound(f"no mission {mission_id}")
+        history = list(mission.metadata.get("checkpoints") or [])
+        entry = {
+            "stage": str(stage),
+            "state": mission.state,
+            "at": time.time(),
+            "data": dict(data or {}),
+        }
+        history.append(entry)
+        self.update_mission_fields(
+            mission_id,
+            {"metadata": {**mission.metadata, "checkpoints": history[-100:]}},
+        )
+        self.append_audit(
+            "checkpoint",
+            actor="openultron",
+            subject_type="mission",
+            subject_id=mission_id,
+            mission_id=mission_id,
+            message=entry["stage"],
+            data=entry,
+        )
+        return entry
+
     def append_audit(
         self,
         event_type: str,

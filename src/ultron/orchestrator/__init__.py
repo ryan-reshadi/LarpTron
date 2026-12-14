@@ -50,6 +50,12 @@ from ultron.orchestrator.models import (
     Task,
     TaskState,
 )
+from ultron.orchestrator.permissions import (
+    Decision,
+    Permission,
+    PermissionDenied,
+    PermissionPolicy,
+)
 from ultron.orchestrator.proposals import (
     MissionDraft,
     Proposal,
@@ -88,6 +94,7 @@ from ultron.orchestrator.service import (
     reset_orchestrator,
     set_orchestrator,
 )
+from ultron.orchestrator.speech import SpeechIO, SpeechUnavailable
 from ultron.orchestrator.store import OrchestratorStore
 from ultron.orchestrator.supervisor import Supervisor, extract_json, parse_review
 from ultron.orchestrator.workspace import (
@@ -111,6 +118,7 @@ __all__ = [
     "ConfigError",
     "Conversation",
     "ConversationContext",
+    "Decision",
     "ConversationManager",
     "CostDecision",
     "FakeRuntime",
@@ -136,6 +144,9 @@ __all__ = [
     "OrchestratorError",
     "OrchestratorReviewer",
     "OrchestratorStore",
+    "Permission",
+    "PermissionDenied",
+    "PermissionPolicy",
     "PolicyViolation",
     "ProjectChange",
     "ProjectRepositories",
@@ -152,6 +163,8 @@ __all__ = [
     "RuntimeResult",
     "SUPERVISOR",
     "SessionState",
+    "SpeechIO",
+    "SpeechUnavailable",
     "StaleVersion",
     "StoreRevisionDispatcher",
     "SubmissionResult",

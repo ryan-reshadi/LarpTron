@@ -39,11 +39,14 @@ committed and unchanged.
 | Concurrency: two missions in two workspaces, peak implementation parallelism observed ≥ 2 | `TestConcurrency` |
 | Provider outage: message stays pending-ish, job requeued with backoff, no session created; mission blocked, not failed | `TestProviderOutage` |
 | Recovery: running job requeued, lost session recorded, mid-run mission paused; pending interpretation requeued | `TestRecovery` |
+| Speech: local transcription into the same pipeline, local TTS, mute, honest `unavailable` state, audio never sent to a model | `tests/orchestrator/test_orchestrator_speech_permissions.py` |
+| Permission tiers per role, refusal raises, decisions audited | same file, `TestPermissions` |
+| Durable checkpoints (`workspace_ready`, `change_submitted`, `integrated`, `accepted`) with metadata merges on fresh reads | same file, `TestCheckpoints` |
 | HTTP surface and CLI | `tests/orchestrator/test_orchestrator_api.py` |
 | CIM: validation, duplicate patch refusal, three-way apply, conflict dispatch, revision, checks, review verdicts, recovery, status | `tests/cim` (63 tests) |
 | CIM is standalone | `tests/cim` imports no `ultron`; `pyproject.toml` lists both packages |
 
-Last full run of the new suites: **171 passed** (`tests/orchestrator` 108 +
+Last full run of the new suites: **185 passed** (`tests/orchestrator` 122 +
 `tests/cim` 63), `ruff check` clean on the new packages.
 
 ## End-to-end state (deterministic runtime)

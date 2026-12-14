@@ -149,6 +149,65 @@ class TestMissionApi:
         assert muted["state"] == "muted"
 
 
+class TestSpeechApi:
+    def test_audio_is_transcribed_then_queued(
+        self, client: TestClient, harness: Harness
+    ) -> None:
+        from ultron.orchestrator.speech import SpeechIO
+
+        harness.set_supervisor(task_reply("from audio"))
+        harness.orchestrator.speech = SpeechIO(
+            transcriber=lambda audio, fmt: {"text": "add a task"}
+        )
+        conversation_id = client.post("/api/conversations", json={}).json()[
+            "conversation_id"
+        ]
+        posted = client.post(
+            f"/api/conversations/{conversation_id}/audio",
+            content=b"RIFF....WAVE",
+            headers={"x-audio-format": "wav"},
+        )
+        assert posted.status_code == 202, posted.text
+        assert posted.json()["transcript"] == "add a task"
+        harness.drain()
+        tasks = harness.orchestrator.store.list_tasks(conversation_id=conversation_id)
+        assert [task.title for task in tasks] == ["from audio"]
+
+    def test_an_empty_audio_body_is_refused(
+        self, client: TestClient, harness: Harness
+    ) -> None:
+        conversation_id = client.post("/api/conversations", json={}).json()[
+            "conversation_id"
+        ]
+        posted = client.post(f"/api/conversations/{conversation_id}/audio", content=b"")
+        assert posted.status_code == 422
+
+    def test_speak_returns_a_local_file(
+        self, client: TestClient, harness: Harness
+    ) -> None:
+        from ultron.orchestrator.speech import SpeechIO
+
+        harness.set_supervisor(task_reply("A task"))
+        conversation_id = client.post("/api/conversations", json={}).json()[
+            "conversation_id"
+        ]
+        client.post(
+            f"/api/conversations/{conversation_id}/messages",
+            json={"text": "make a task"},
+        )
+        harness.drain()
+        harness.orchestrator.speech = SpeechIO(
+            speaker=lambda text, voice: {
+                "path": "/tmp/reply.mp3",
+                "format": "mp3",
+                "backend": "fake",
+            }
+        )
+        spoken = client.post(f"/api/conversations/{conversation_id}/speak", json={})
+        assert spoken.status_code == 200, spoken.text
+        assert spoken.json()["path"] == "/tmp/reply.mp3"
+
+
 def _write(workspace: str, name: str, text: str) -> str:
     (Path(workspace) / name).write_text(text, encoding="utf-8")
     return f"wrote {name}"

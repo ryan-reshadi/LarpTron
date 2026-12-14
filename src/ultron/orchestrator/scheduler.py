@@ -37,6 +37,7 @@ from ultron.orchestrator.models import (
     TaskState,
     new_id,
 )
+from ultron.orchestrator.permissions import Permission
 from ultron.orchestrator.proposals import Proposal, ProposalOperation
 from ultron.orchestrator.providers import ProviderUnavailable
 from ultron.orchestrator.review import (
@@ -45,7 +46,7 @@ from ultron.orchestrator.review import (
     accept,
     acceptance_checks,
 )
-from ultron.orchestrator.roles import IMPLEMENTER, system_prompt
+from ultron.orchestrator.roles import IMPLEMENTER, REVIEWER, system_prompt
 from ultron.orchestrator.runtime import CancellationToken, Cancelled
 from ultron.orchestrator.sessions import SessionRunner
 from ultron.orchestrator.workspace import WorkspaceError, WorkspaceManager
@@ -456,6 +457,12 @@ class MissionScheduler:
             )
         if MissionState(mission.state) is not MissionState.RUNNING:
             return JobResult(status="skipped", detail=f"mission is {mission.state}")
+        self.store.record_checkpoint(
+            mission.mission_id,
+            "workspace_ready",
+            {"workspace": workspace, "base_revision": mission.base_revision},
+        )
+        self._require(mission, IMPLEMENTER, Permission.WRITE_WORKSPACE)
         self._set_tasks(mission, TaskState.IN_PROGRESS)
         prompt = self._implementer_prompt(mission)
         try:
@@ -576,9 +583,9 @@ class MissionScheduler:
             {
                 "workspace_id": info.path,
                 "base_revision": info.base_revision,
-                "metadata": {**mission.metadata, "workspaces": history},
             },
         )
+        self._merge_metadata(mission.mission_id, {"workspaces": history})
         self.store.append_audit(
             "workspace_created",
             actor="openultron",
@@ -589,6 +596,31 @@ class MissionScheduler:
             data={"base_revision": info.base_revision, "branch": info.branch},
         )
         return info.path
+
+    def _merge_metadata(self, mission_id: str, updates: dict[str, Any]) -> Mission:
+        """Merge mission metadata on a fresh read so concurrent writers are kept."""
+        current = self.store.require_mission(mission_id)
+        return self.store.update_mission_fields(
+            mission_id, {"metadata": {**current.metadata, **updates}}
+        )
+
+    def _require(self, mission: Mission, role: str, permission: Permission) -> None:
+        """Refuse a role action outside its permission tier, and record it."""
+        policy = getattr(self, "permissions", None)
+        if policy is None:
+            return
+        decision = policy.decide(role, permission)
+        self.store.append_audit(
+            "permission_checked",
+            actor="openultron",
+            subject_type="mission",
+            subject_id=mission.mission_id,
+            mission_id=mission.mission_id,
+            message=decision.reason,
+            data=decision.to_dict(),
+        )
+        if not decision.allowed:
+            raise PolicyViolation(decision.reason)
 
     def _set_tasks(self, mission: Mission, state: TaskState) -> None:
         for task in self.store.list_tasks(mission_id=mission.mission_id, limit=200):
@@ -720,20 +752,21 @@ class MissionScheduler:
         mirror_change(self.store, record)
         self.store.update_mission_fields(
             mission.mission_id,
+            {},
+        )
+        self._merge_metadata(
+            mission.mission_id,
             {
-                "metadata": {
-                    **mission.metadata,
-                    "change_attempt": attempt,
-                    "change_ids": [
-                        *[
-                            item
-                            for item in mission.metadata.get("change_ids") or []
-                            if item != change_id
-                        ],
-                        change_id,
+                "change_attempt": attempt,
+                "change_ids": [
+                    *[
+                        item
+                        for item in mission.metadata.get("change_ids") or []
+                        if item != change_id
                     ],
-                    "last_change": change_id,
-                }
+                    change_id,
+                ],
+                "last_change": change_id,
             },
         )
         current = self.store.require_mission(mission.mission_id)
@@ -761,6 +794,11 @@ class MissionScheduler:
             mission_id=mission.mission_id,
             message=f"{len(files)} file(s)",
             data={"files": files, "base_revision": base},
+        )
+        self.store.record_checkpoint(
+            mission.mission_id,
+            "change_submitted",
+            {"change_id": change_id, "files": files},
         )
         self._enqueue(
             current,
@@ -851,6 +889,14 @@ class MissionScheduler:
                 mission_id=mission.mission_id,
                 message=record.integration_revision[:12],
                 data={"revision": record.integration_revision},
+            )
+            self.store.record_checkpoint(
+                mission.mission_id,
+                "integrated",
+                {
+                    "change_id": change_id,
+                    "revision": record.integration_revision,
+                },
             )
             if MissionState(mission.state) is MissionState.INTEGRATION_PENDING:
                 self.store.transition_mission(
@@ -958,6 +1004,7 @@ class MissionScheduler:
                     mission = self.store.require_mission(mission.mission_id)
             else:
                 return JobResult(status="skipped", detail=f"mission is {mission.state}")
+        self._require(mission, REVIEWER, Permission.READ_PROJECT)
         evidence = [item.to_dict() for item in record.proposal.test_evidence]
         try:
             review = self.reviewer.review(
@@ -1032,6 +1079,11 @@ class MissionScheduler:
             )
         except OrchestratorError as exc:
             return self._fail_mission(mission, str(exc))
+        self.store.record_checkpoint(
+            accepted.mission_id,
+            "accepted",
+            {"change_id": getattr(record, "change_id", "")},
+        )
         return JobResult(
             status="accepted",
             detail=accepted.mission_id,
@@ -1096,13 +1148,9 @@ class MissionScheduler:
         )
         self.store.update_mission_fields(
             mission.mission_id,
-            {
-                "metadata": {
-                    **mission.metadata,
-                    "review_revisions": revisions + 1,
-                }
-            },
+            {},
         )
+        self._merge_metadata(mission.mission_id, {"review_revisions": revisions + 1})
         self.store.transition_mission(
             mission.mission_id,
             MissionState.REVISION_REQUIRED,

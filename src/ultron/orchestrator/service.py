@@ -17,6 +17,7 @@ from ultron.orchestrator.config import OrchestratorConfig
 from ultron.orchestrator.conversations import ConversationManager
 from ultron.orchestrator.missions import MissionService
 from ultron.orchestrator.models import OrchestratorError
+from ultron.orchestrator.permissions import PermissionPolicy
 from ultron.orchestrator.proposals import parse_proposal
 from ultron.orchestrator.providers import (
     ModelEntry,
@@ -27,6 +28,7 @@ from ultron.orchestrator.review import Reviewer
 from ultron.orchestrator.runtime import AgentRuntime, FakeRuntime, OpenCodeRuntime
 from ultron.orchestrator.scheduler import MissionScheduler
 from ultron.orchestrator.sessions import SessionRunner
+from ultron.orchestrator.speech import SpeechIO, SpeechUnavailable
 from ultron.orchestrator.store import OrchestratorStore
 from ultron.orchestrator.supervisor import Supervisor
 from ultron.orchestrator.workspace import WorkspaceManager
@@ -135,6 +137,8 @@ class Orchestrator:
             config=config,
         )
         self.applier = ProposalApplier(self.store, config)
+        self.permissions = PermissionPolicy()
+        self.speech = SpeechIO(config=config)
         self.missions = MissionService(self.store, config)
         self.commands = CommandService(
             self.store,
@@ -160,6 +164,7 @@ class Orchestrator:
             projects=self.projects,
             cim=self.cim,
         )
+        self.scheduler.permissions = self.permissions
         self.commands.control = self.scheduler.control
         self._started = False
         self.recovery_report: dict[str, Any] = {}
@@ -242,6 +247,61 @@ class Orchestrator:
             payload["state"] = message.state if message is not None else result.state
             return payload
         return result.to_dict()
+
+    # -- speech --------------------------------------------------------
+    def listen(
+        self,
+        conversation_id: str,
+        audio: bytes,
+        *,
+        format: str = "wav",
+        message_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Transcribe local audio, then feed the transcript to the pipeline."""
+        transcript = self.speech.transcribe(audio, format=format)
+        self.store.require_conversation(conversation_id)
+        self.store.append_audit(
+            "speech_transcribed",
+            actor="openultron",
+            subject_type="conversation",
+            subject_id=conversation_id,
+            conversation_id=conversation_id,
+            message=transcript["backend"],
+            data={
+                "language": transcript["language"],
+                "duration_seconds": transcript["duration_seconds"],
+                "characters": len(transcript["text"]),
+            },
+        )
+        submitted = self.conversations.submit_speech(
+            conversation_id, transcript["text"], message_id=message_id
+        )
+        return {
+            **submitted.to_dict(),
+            "transcript": transcript["text"],
+            "backend": transcript["backend"],
+        }
+
+    def speak(
+        self, conversation_id: str, text: str = "", *, voice_id: str = ""
+    ) -> dict[str, Any]:
+        """Read a reply (or the last reply) with a local TTS backend."""
+        if self.conversations.speech_muted(conversation_id):
+            return {"state": "muted", "reason": "speech is muted in this conversation"}
+        spoken = text.strip() or self.conversations.last_reply(conversation_id)
+        if not spoken:
+            raise SpeechUnavailable("there is no reply to speak")
+        result = self.speech.speak(spoken, voice_id=voice_id)
+        self.store.append_audit(
+            "speech_synthesized",
+            actor="openultron",
+            subject_type="conversation",
+            subject_id=conversation_id,
+            conversation_id=conversation_id,
+            message=result["backend"],
+            data={"characters": len(spoken), "format": result["format"]},
+        )
+        return result
 
     # -- mission controls ---------------------------------------------
     def create_mission(
@@ -355,6 +415,8 @@ class Orchestrator:
             "models": self.registry.snapshot(),
             "zero_spend": self.policy.status(),
             "projects": self.projects.keys(),
+            "speech": self.speech.status(),
+            "permissions": self.permissions.describe(),
             "cim": cim_status,
             "recovery": self.recovery_report,
             "schema_version": self.store.schema_version(),

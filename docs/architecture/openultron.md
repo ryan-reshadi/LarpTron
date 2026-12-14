@@ -109,6 +109,23 @@ not proposed by a model.
 The decision for every model is visible in `GET /api/missions/providers` and
 `ultron mission status`.
 
+## Speech, permissions and checkpoints
+
+* **Speech is local.** `orchestrator/speech.py` uses the existing
+  `faster-whisper` backend to turn audio into text, then feeds the transcript
+  into the same conversation pipeline. Audio bytes are never stored or sent
+  anywhere; only the transcript reaches a model. Optional local TTS reads a
+  reply back, and `/mute` turns that off per conversation. When a backend is
+  missing, `status()["speech"]` says so and the request is refused with the
+  reason — no fake success.
+* **Permissions are code, not prompts.** `orchestrator/permissions.py` gives each
+  role a tier: supervisor reads, implementer writes only inside its workspace,
+  reviewer reads, integration alone may modify shared state. Every role action
+  is checked and the decision is audited (`permission_checked`).
+* **Checkpoints are durable.** `workspace_ready`, `change_submitted`,
+  `integrated` and `accepted` are written into the mission metadata and the
+  audit log. After a crash, the last checkpoint shows what must not be repeated.
+
 ## Storage
 
 `~/.openjarvis/orchestrator.db` (WAL) holds conversations, messages, tasks,
@@ -164,6 +181,8 @@ context large enough for the prompt).
 | POST | `/api/conversations` | Start a conversation |
 | POST | `/api/conversations/{id}/messages` | Typed message |
 | POST | `/api/conversations/{id}/speech` | Transcript from speech |
+| POST | `/api/conversations/{id}/audio` | Local audio bytes (wav) to transcribe |
+| POST | `/api/conversations/{id}/speak` | Local TTS for a reply |
 | GET | `/api/conversations/{id}/messages` | Message history |
 
 Writes return 202/201 with the queued message or the mission; the model runs on

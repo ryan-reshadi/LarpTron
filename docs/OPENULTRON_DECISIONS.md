@@ -257,7 +257,7 @@ package can be reasoned about, tested and removed without touching either.
 contract); a second repository (loses shared packaging and tests); a service
 process per role (operational cost with no benefit on one machine).
 
-**Evidence:** `tests/orchestrator/` (108 tests) runs the whole pipeline with a
+**Evidence:** `tests/orchestrator/` (122 tests) runs the whole pipeline with a
 real Git project and a deterministic runtime; `tests/workers/` is untouched and
 still passes.
 

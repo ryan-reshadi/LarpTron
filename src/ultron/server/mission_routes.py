@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from typing import Any, Callable, Optional
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, Field
 
 from ultron.orchestrator import Orchestrator, get_orchestrator
@@ -40,6 +40,11 @@ class ConversationMessage(BaseModel):
 class SpeechMessage(BaseModel):
     transcript: str = Field(min_length=1, max_length=32000)
     message_id: str = ""
+
+
+class SpeakRequest(BaseModel):
+    text: str = ""
+    voice_id: str = ""
 
 
 class Decision(BaseModel):
@@ -204,6 +209,24 @@ def create_mission_router(
             ).to_dict()
 
         return _handle(action)
+
+    @router.post("/api/conversations/{conversation_id}/audio", status_code=202)
+    async def send_audio(conversation_id: str, request: Request) -> dict[str, Any]:
+        body = await request.body()
+        if not body:
+            raise HTTPException(status_code=422, detail="the audio body is empty")
+        audio_format = request.headers.get("x-audio-format", "wav")
+        return _handle(
+            lambda: service().listen(conversation_id, body, format=audio_format)
+        )
+
+    @router.post("/api/conversations/{conversation_id}/speak")
+    async def speak(conversation_id: str, payload: SpeakRequest) -> dict[str, Any]:
+        return _handle(
+            lambda: service().speak(
+                conversation_id, payload.text, voice_id=payload.voice_id
+            )
+        )
 
     return router
 
