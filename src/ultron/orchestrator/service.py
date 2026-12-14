@@ -1,0 +1,450 @@
+"""The orchestrator facade: one object that wires every subsystem together."""
+
+from __future__ import annotations
+
+import logging
+import os
+import tempfile
+import threading
+import time
+from pathlib import Path
+from typing import Any, Callable
+
+from ultron.orchestrator.actions import ProposalApplier
+from ultron.orchestrator.cim_adapter import ProjectRepositories, build_cim
+from ultron.orchestrator.commands import CommandService
+from ultron.orchestrator.config import OrchestratorConfig
+from ultron.orchestrator.conversations import ConversationManager
+from ultron.orchestrator.missions import MissionService
+from ultron.orchestrator.models import OrchestratorError
+from ultron.orchestrator.proposals import parse_proposal
+from ultron.orchestrator.providers import (
+    ModelEntry,
+    ModelRegistry,
+    ZeroSpendPolicy,
+)
+from ultron.orchestrator.review import Reviewer
+from ultron.orchestrator.runtime import AgentRuntime, FakeRuntime, OpenCodeRuntime
+from ultron.orchestrator.scheduler import MissionScheduler
+from ultron.orchestrator.sessions import SessionRunner
+from ultron.orchestrator.store import OrchestratorStore
+from ultron.orchestrator.supervisor import Supervisor
+from ultron.orchestrator.workspace import WorkspaceManager
+
+logger = logging.getLogger(__name__)
+
+RuntimeFactory = Callable[[str, ModelEntry, str], AgentRuntime | None]
+
+
+def opencode_factory(config: OrchestratorConfig) -> RuntimeFactory:
+    password = os.environ.get("OPENCODE_SERVER_PASSWORD", "")
+
+    def factory(role: str, entry: ModelEntry, workspace: str) -> AgentRuntime | None:
+        # A fresh runtime per call keeps one workspace per session. When the
+        # server is managed by OpenUltron, base_url stays empty so the adapter
+        # starts `opencode serve` inside that workspace.
+        return OpenCodeRuntime(
+            "" if config.opencode_start_server else config.opencode_base_url,
+            password=password,
+            command=config.opencode_command,
+            workspace=workspace,
+            start_server=config.opencode_start_server,
+            timeout=config.session_timeout,
+        )
+
+    return factory
+
+
+def fake_factory(_config: OrchestratorConfig) -> RuntimeFactory:
+    """Explicitly-configured deterministic runtime. Never a silent fallback."""
+
+    def factory(_role: str, _entry: ModelEntry, _workspace: str) -> AgentRuntime:
+        return FakeRuntime()
+
+    return factory
+
+
+def build_runtime_factory(config: OrchestratorConfig) -> RuntimeFactory | None:
+    if config.runtime == "opencode":
+        return opencode_factory(config)
+    if config.runtime == "fake":
+        return fake_factory(config)
+    return None
+
+
+class Orchestrator:
+    """Owns conversations, missions, scheduling, integration and acceptance."""
+
+    def __init__(
+        self,
+        config: OrchestratorConfig,
+        *,
+        store: OrchestratorStore | None = None,
+        registry: ModelRegistry | None = None,
+        runtime_factory: RuntimeFactory | None = None,
+        cim: Any = None,
+        projects: ProjectRepositories | None = None,
+        workspaces: WorkspaceManager | None = None,
+        start: bool = False,
+    ) -> None:
+        config.validate()
+        self.config = config
+        self.store = store or OrchestratorStore(config.db_path)
+        self.registry = registry or ModelRegistry.from_file(
+            config.models_path, store=self.store
+        )
+        self.policy = ZeroSpendPolicy(config, self.store)
+        self.runtime_factory = (
+            runtime_factory
+            if runtime_factory is not None
+            else build_runtime_factory(config)
+        )
+        self.sessions = SessionRunner(
+            self.store,
+            self.registry,
+            self.policy,
+            runtime_factory=self.runtime_factory,
+            default_timeout=config.session_timeout,
+        )
+        self.workspaces = workspaces or WorkspaceManager(
+            config.workspace_root, protected_paths=config.protected_paths
+        )
+        self.projects = projects or ProjectRepositories(
+            staging_root=str(Path(tempfile.gettempdir()) / "openultron-cim")
+        )
+        self.supervisor = Supervisor(
+            self.store,
+            self.registry,
+            self.policy,
+            runtime_factory=self.runtime_factory,
+            max_prompt_chars=config.max_prompt_chars,
+            session_timeout=config.session_timeout,
+        )
+        self.reviewer = Reviewer(
+            self.store,
+            self.registry,
+            self.policy,
+            runtime_factory=self.runtime_factory,
+            max_prompt_chars=config.max_prompt_chars,
+            session_timeout=config.session_timeout,
+        )
+        self.cim = cim or build_cim(
+            store=self.store,
+            reviewer=self.reviewer,
+            projects=self.projects,
+            config=config,
+        )
+        self.applier = ProposalApplier(self.store, config)
+        self.missions = MissionService(self.store, config)
+        self.commands = CommandService(
+            self.store,
+            config,
+            policy_status=self.policy.status,
+        )
+        self.conversations = ConversationManager(
+            self.store,
+            config,
+            supervisor=self.supervisor,
+            applier=self.applier,
+            commands=self.commands,
+        )
+        self.scheduler = MissionScheduler(
+            store=self.store,
+            config=config,
+            conversations=self.conversations,
+            missions=self.missions,
+            supervisor=self.supervisor,
+            reviewer=self.reviewer,
+            sessions=self.sessions,
+            workspaces=self.workspaces,
+            projects=self.projects,
+            cim=self.cim,
+        )
+        self.commands.control = self.scheduler.control
+        self._started = False
+        self.recovery_report: dict[str, Any] = {}
+        self.started_at = time.time()
+        if start:
+            self.start()
+
+    # -- lifecycle ------------------------------------------------------
+    def start(self) -> None:
+        if self._started:
+            return
+        self.recovery_report = _recover(self.store, self.scheduler)
+        self.scheduler.start()
+        self._started = True
+        self.store.append_audit(
+            "orchestrator_started",
+            actor="openultron",
+            subject_type="system",
+            subject_id="orchestrator",
+            message="scheduler started",
+            data={
+                "runtime": self.config.runtime,
+                "lanes": dict(self.config.lane_concurrency),
+            },
+        )
+
+    def stop(self, timeout: float = 30.0) -> None:
+        self.scheduler.stop(timeout=timeout)
+        self._started = False
+        self.store.append_audit(
+            "orchestrator_stopped",
+            actor="openultron",
+            subject_type="system",
+            subject_id="orchestrator",
+            message="scheduler stopped",
+        )
+
+    def close(self) -> None:
+        self.stop()
+        cim_store = getattr(self.cim, "store", None)
+        if cim_store is not None:
+            cim_store.close()
+        self.store.close()
+
+    stop_scheduler = stop
+
+    # -- conversation API ----------------------------------------------
+    def start_conversation(
+        self, title: str = "", project_path: str = ""
+    ) -> dict[str, Any]:
+        return self.conversations.start(title, project_path).to_dict()
+
+    def say(
+        self,
+        conversation_id: str,
+        text: str,
+        *,
+        modality: str = "typed",
+        message_id: str | None = None,
+        wait: bool = False,
+        timeout: float = 120.0,
+    ) -> dict[str, Any]:
+        result = self.conversations.submit(
+            conversation_id, text, modality=modality, message_id=message_id or None
+        )
+        if wait and result.queued:
+            deadline = time.monotonic() + timeout
+            while time.monotonic() < deadline:
+                message = self.store.get_message(result.message.message_id)
+                if message is None or message.state != "interpretation_pending":
+                    break
+                if self.recovery_report.get("scheduler_paused"):
+                    break
+                time.sleep(0.1)
+                if not self._started:
+                    self.scheduler.drain(limit=20)
+            reply = self.conversations.last_reply(conversation_id)
+            payload = result.to_dict()
+            payload["reply"] = reply
+            payload["state"] = message.state if message is not None else result.state
+            return payload
+        return result.to_dict()
+
+    # -- mission controls ---------------------------------------------
+    def create_mission(
+        self,
+        goal: str,
+        *,
+        project_path: str = "",
+        conversation_id: str = "",
+        plan: list[str] | None = None,
+        acceptance_criteria: list[str] | None = None,
+        risk: str = "low",
+        priority: int = 0,
+        run: bool = True,
+    ) -> dict[str, Any]:
+        """Create a mission without a supervisor round trip."""
+        if not conversation_id:
+            conversation_id = self.start_conversation(goal[:80], project_path)[
+                "conversation_id"
+            ]
+        proposal = parse_proposal(
+            {
+                "operation": "create_mission",
+                "mission": {
+                    "goal": goal,
+                    "plan": list(plan or []),
+                    "acceptance_criteria": list(acceptance_criteria or []),
+                    "project_path": project_path,
+                    "risk": risk,
+                    "priority": priority,
+                },
+            }
+        )
+        applied = self.applier.apply(
+            proposal, conversation_id=conversation_id, message_id=""
+        )
+        if not applied.mission_id:
+            raise OrchestratorError("the mission was not created")
+        if not run:
+            self.pause(applied.mission_id)
+        return self.missions.get(applied.mission_id).to_dict()
+
+    def approve(self, mission_id: str) -> dict[str, Any]:
+        return self.missions.approve(mission_id).to_dict()
+
+    def reject(self, mission_id: str, reason: str = "") -> dict[str, Any]:
+        return self.missions.reject(
+            mission_id, reason or "rejected by the user"
+        ).to_dict()
+
+    def pause(self, mission_id: str) -> dict[str, Any]:
+        return self.missions.pause(mission_id).to_dict()
+
+    def resume(self, mission_id: str) -> dict[str, Any]:
+        return self.missions.resume(mission_id).to_dict()
+
+    def cancel(self, mission_id: str, reason: str = "") -> dict[str, Any]:
+        self.scheduler.cancel(mission_id)
+        return self.missions.cancel(
+            mission_id, reason or "cancelled by the user"
+        ).to_dict()
+
+    def mission_detail(self, mission_id: str) -> dict[str, Any]:
+        mission = self.missions.get(mission_id)
+        return {
+            "mission": mission.to_dict(),
+            "tasks": [
+                task.to_dict()
+                for task in self.store.list_tasks(mission_id=mission_id, limit=200)
+            ],
+            "sessions": [
+                session.to_dict()
+                for session in self.store.list_sessions(mission_id=mission_id, limit=50)
+            ],
+            "changes": [
+                change.to_dict()
+                for change in self.store.list_changes(mission_id=mission_id, limit=20)
+            ],
+            "audit": self.store.list_audit(mission_id=mission_id, limit=100),
+        }
+
+    # -- diagnostics ----------------------------------------------------
+    def status(self) -> dict[str, Any]:
+        queue = self.store.list_queue(limit=500)
+        lanes: dict[str, dict[str, int]] = {
+            lane: {"queued": 0, "running": 0} for lane in self.config.lane_concurrency
+        }
+        for item in queue:
+            slot = lanes.setdefault(item.lane, {"queued": 0, "running": 0})
+            if item.status in slot:
+                slot[item.status] += 1
+        missions = self.store.list_missions(limit=500)
+        by_state: dict[str, int] = {}
+        for mission in missions:
+            by_state[mission.state] = by_state.get(mission.state, 0) + 1
+        changes = self.store.list_changes(limit=200)
+        cim_status: dict[str, Any] = {}
+        for project_id in self.projects.keys():
+            try:
+                cim_status[project_id] = self.cim.status(project_id)
+            except Exception as exc:  # noqa: BLE001 - a status must not fail
+                cim_status[project_id] = {"error": str(exc)[:500]}
+        return {
+            "started": self._started,
+            "uptime_seconds": max(0.0, time.time() - self.started_at),
+            "config": self.config.to_public_dict(),
+            "runtime": self.config.runtime,
+            "counts": self.store.counts(),
+            "missions_by_state": by_state,
+            "changes_by_status": _count_by(changes, "status"),
+            "lanes": lanes,
+            "models": self.registry.snapshot(),
+            "zero_spend": self.policy.status(),
+            "projects": self.projects.keys(),
+            "cim": cim_status,
+            "recovery": self.recovery_report,
+            "schema_version": self.store.schema_version(),
+        }
+
+    def audit(self, **filters: Any) -> list[dict[str, Any]]:
+        return self.store.list_audit(**filters)
+
+    def providers(self) -> dict[str, Any]:
+        entries = []
+        for entry in self.registry.entries():
+            verdict = self.policy.decide(entry)
+            entries.append(
+                {
+                    **entry.to_dict(),
+                    "availability": self.registry.state_of(entry).get(
+                        "status", "unknown"
+                    ),
+                    "cost": verdict.to_dict(),
+                }
+            )
+        return {
+            "models": entries,
+            "zero_spend": self.policy.status(),
+            "runtime": self.config.runtime,
+            "models_path": self.config.models_path,
+        }
+
+
+def _count_by(items: list[Any], attribute: str) -> dict[str, int]:
+    counts: dict[str, int] = {}
+    for item in items:
+        value = str(getattr(item, attribute, "") or "unknown")
+        counts[value] = counts.get(value, 0) + 1
+    return counts
+
+
+def _recover(store: OrchestratorStore, scheduler: MissionScheduler) -> dict[str, Any]:
+    from ultron.orchestrator.recovery import reconcile
+
+    try:
+        report = reconcile(store, scheduler)
+    except Exception as exc:  # noqa: BLE001 - a boot must not fail on recovery
+        logger.warning("recovery failed", exc_info=True)
+        return {"error": str(exc)[:2000]}
+    return report
+
+
+_LOCK = threading.Lock()
+_INSTANCE: Orchestrator | None = None
+
+
+def get_orchestrator(
+    config: OrchestratorConfig | None = None, *, start: bool = True
+) -> Orchestrator:
+    global _INSTANCE
+    with _LOCK:
+        if _INSTANCE is None:
+            _INSTANCE = Orchestrator(
+                config or OrchestratorConfig.from_env(), start=start
+            )
+        return _INSTANCE
+
+
+def set_orchestrator(orchestrator: Orchestrator | None) -> None:
+    global _INSTANCE
+    with _LOCK:
+        _INSTANCE = orchestrator
+
+
+def reset_orchestrator() -> None:
+    global _INSTANCE
+    with _LOCK:
+        instance = _INSTANCE
+        _INSTANCE = None
+    if instance is not None:
+        try:
+            instance.stop(timeout=5.0)
+        except Exception:  # noqa: BLE001 - shutdown is best effort
+            logger.debug("orchestrator shutdown failed", exc_info=True)
+        instance.store.close()
+
+
+__all__ = [
+    "Orchestrator",
+    "RuntimeFactory",
+    "build_runtime_factory",
+    "fake_factory",
+    "get_orchestrator",
+    "opencode_factory",
+    "reset_orchestrator",
+    "set_orchestrator",
+]

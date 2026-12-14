@@ -20,7 +20,7 @@ from change_integration_manager import (
 )
 from change_integration_manager.contracts import ChangeProposal
 from change_integration_manager.ports import AllowAllPolicy
-from conftest import Repo
+from tests.cim.conftest import Repo
 
 
 def proposal(
@@ -105,7 +105,9 @@ class Reviewer:
 class SlowChecks:
     """A check runner that changes the canonical project while it runs once."""
 
-    def __init__(self, repo: Repo, *, pass_checks: bool = True, race: bool = True) -> None:
+    def __init__(
+        self, repo: Repo, *, pass_checks: bool = True, race: bool = True
+    ) -> None:
         self.repo = repo
         self.pass_checks = pass_checks
         self.race = race
@@ -364,7 +366,9 @@ class TestConflictAndRevision:
     def test_an_unchanged_revision_is_refused(self, repo: Repo) -> None:
         base = repo.head()
         service, _, _ = build(repo, dispatcher=Dispatcher())
-        service.submit(proposal(repo, change_id="change-1", new="VALUE = 2\n", base=base))
+        service.submit(
+            proposal(repo, change_id="change-1", new="VALUE = 2\n", base=base)
+        )
         losing = proposal(repo, change_id="change-2", new="VALUE = 3\n", base=base)
         service.submit(losing)
         service.process_queue("proj")
@@ -387,7 +391,9 @@ class TestConflictAndRevision:
         service.process_queue("proj")
         assert service.get("change-1").status is ChangeStatus.REVISION_REQUESTED
         assert len(dispatcher.requests) == 1
-        revised = proposal(repo, change_id="change-1", old="VALUE = 1\n", new="VALUE = 8\n")
+        revised = proposal(
+            repo, change_id="change-1", old="VALUE = 1\n", new="VALUE = 8\n"
+        )
         service.submit_revision("change-1", revised)
         service.process_queue("proj")
         record = service.get("change-1")

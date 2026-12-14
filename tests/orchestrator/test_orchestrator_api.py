@@ -1,0 +1,239 @@
+"""API and CLI tests for the mission control plane."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+from click.testing import CliRunner
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
+from tests.orchestrator.conftest import (
+    Harness,
+    mission_reply,
+    review_reply,
+    task_reply,
+)
+from ultron.cli.mission_cmd import mission as mission_cli
+from ultron.server.mission_routes import create_mission_router
+
+
+@pytest.fixture
+def client(harness: Harness) -> TestClient:
+    app = FastAPI()
+    app.include_router(
+        create_mission_router(orchestrator_factory=lambda: harness.orchestrator)
+    )
+    return TestClient(app)
+
+
+@pytest.fixture
+def cli(harness: Harness, monkeypatch: pytest.MonkeyPatch) -> CliRunner:
+    monkeypatch.setattr(
+        "ultron.cli.mission_cmd.get_orchestrator", lambda: harness.orchestrator
+    )
+    return CliRunner()
+
+
+class TestMissionApi:
+    def test_status_reports_the_control_plane(self, client: TestClient) -> None:
+        body = client.get("/api/missions/status").json()
+        assert body["runtime"] == "opencode"
+        assert body["zero_spend"]["default_state"] == "PAID_INFERENCE_DISABLED"
+        assert "implementation" in body["lanes"]
+
+    def test_a_conversation_round_trip(
+        self, client: TestClient, harness: Harness
+    ) -> None:
+        harness.set_supervisor(task_reply("Buy milk"))
+        created = client.post("/api/conversations", json={"title": "errands"}).json()
+        conversation_id = created["conversation_id"]
+        posted = client.post(
+            f"/api/conversations/{conversation_id}/messages",
+            json={"text": "buy milk"},
+        )
+        assert posted.status_code == 202
+        harness.drain()
+        messages = client.get(f"/api/conversations/{conversation_id}/messages").json()[
+            "messages"
+        ]
+        assert [item["role"] for item in messages] == ["user", "assistant"]
+        assert messages[1]["content"].startswith("Created task-")
+
+    def test_a_command_does_not_need_a_model(
+        self, client: TestClient, harness: Harness
+    ) -> None:
+        harness.set_supervisor()
+        conversation_id = client.post("/api/conversations", json={}).json()[
+            "conversation_id"
+        ]
+        client.post(
+            f"/api/conversations/{conversation_id}/messages",
+            json={"text": "/status"},
+        )
+        messages = client.get(f"/api/conversations/{conversation_id}/messages").json()[
+            "messages"
+        ]
+        assert "OpenUltron status" in messages[1]["content"]
+
+    def test_a_mission_is_created_and_listed(
+        self, client: TestClient, harness: Harness
+    ) -> None:
+        harness.set_implementer(
+            lambda request: _write(request.workspace, "greet.txt", "hello\n")
+        )
+        harness.set_reviewer(review_reply("pass"))
+        created = client.post(
+            "/api/missions",
+            json={
+                "goal": "Add a greeting",
+                "project_path": str(harness.project.path),
+                "plan": ["Add greet.txt"],
+                "acceptance_criteria": ["the file exists"],
+            },
+        )
+        assert created.status_code == 201
+        mission_id = created.json()["mission_id"]
+        listing = client.get("/api/missions").json()["missions"]
+        assert [item["mission_id"] for item in listing] == [mission_id]
+        detail = client.get(f"/api/missions/{mission_id}").json()
+        assert detail["mission"]["state"] in {
+            "ready",
+            "scheduled",
+            "running",
+            "implementation_complete",
+        }
+        assert detail["tasks"]
+
+    def test_pause_resume_cancel(self, client: TestClient, harness: Harness) -> None:
+        created = client.post(
+            "/api/missions",
+            json={
+                "goal": "Add a greeting",
+                "project_path": str(harness.project.path),
+                "plan": ["Add greet.txt"],
+                "acceptance_criteria": ["the file exists"],
+                "run": False,
+            },
+        ).json()
+        mission_id = created["mission_id"]
+        assert created["state"] == "paused"
+        resumed = client.post(f"/api/missions/{mission_id}/resume")
+        assert resumed.json()["state"] == "ready"
+        cancelled = client.post(f"/api/missions/{mission_id}/cancel")
+        assert cancelled.json()["state"] == "cancelled"
+
+    def test_an_unknown_mission_is_a_404(self, client: TestClient) -> None:
+        assert client.get("/api/missions/mission-nope").status_code == 404
+
+    def test_speech_is_accepted_and_muted(
+        self, client: TestClient, harness: Harness
+    ) -> None:
+        harness.set_supervisor(task_reply("from speech"))
+        conversation_id = client.post("/api/conversations", json={}).json()[
+            "conversation_id"
+        ]
+        first = client.post(
+            f"/api/conversations/{conversation_id}/speech",
+            json={"transcript": "add a task"},
+        )
+        assert first.status_code == 202
+        harness.drain()
+        harness.say(conversation_id, "/mute")
+        muted = client.post(
+            f"/api/conversations/{conversation_id}/speech",
+            json={"transcript": "another task"},
+        ).json()
+        assert muted["state"] == "muted"
+
+
+def _write(workspace: str, name: str, text: str) -> str:
+    (Path(workspace) / name).write_text(text, encoding="utf-8")
+    return f"wrote {name}"
+
+
+class TestMissionCli:
+    def test_status(self, cli: CliRunner) -> None:
+        result = cli.invoke(mission_cli, ["status"])
+        assert result.exit_code == 0, result.output
+        assert "runtime=opencode" in result.output
+        assert "Paid inference: disabled" in result.output
+
+    def test_create_and_show(self, cli: CliRunner, harness: Harness) -> None:
+        created = cli.invoke(
+            mission_cli,
+            [
+                "create",
+                "Add a file",
+                "--project",
+                str(harness.project.path),
+                "--plan",
+                "Add it",
+                "--criteria",
+                "the file exists",
+                "--no-run",
+                "--json",
+            ],
+        )
+        assert created.exit_code == 0, created.output
+        payload = json.loads(created.output)
+        mission_id = payload["mission_id"]
+        shown = cli.invoke(mission_cli, ["show", mission_id])
+        assert shown.exit_code == 0
+        assert mission_id in shown.output
+        assert "paused" in shown.output
+
+    def test_approve_and_cancel(self, cli: CliRunner, harness: Harness) -> None:
+        harness.set_supervisor(
+            mission_reply("Add a file", ["Add it"], ["the file exists"])
+        )
+        started = cli.invoke(
+            mission_cli,
+            [
+                "create",
+                "Add a file",
+                "--project",
+                str(harness.project.path),
+                "--plan",
+                "Add it",
+                "--criteria",
+                "the file exists",
+                "--no-run",
+            ],
+        )
+        mission_id = started.output.split()[0]
+        approved = cli.invoke(mission_cli, ["approve", mission_id])
+        assert approved.exit_code != 0  # it is paused, not awaiting approval
+        assert "paused" in str(approved.exception).lower()
+
+    def test_say_and_conversations(self, cli: CliRunner, harness: Harness) -> None:
+        harness.set_supervisor(task_reply("A task"))
+        started = cli.invoke(
+            mission_cli,
+            [
+                "new-conversation",
+                "--title",
+                "cli",
+                "--project",
+                str(harness.project.path),
+            ],
+        )
+        conversation_id = started.output.strip()
+        sent = cli.invoke(mission_cli, ["say", conversation_id, "make a task"])
+        assert sent.exit_code == 0, sent.output
+        harness.drain()
+        listed = cli.invoke(mission_cli, ["conversations"])
+        assert conversation_id in listed.output
+
+    def test_providers_and_audit(self, cli: CliRunner, harness: Harness) -> None:
+        providers = cli.invoke(mission_cli, ["providers"])
+        assert providers.exit_code == 0
+        assert "opencode/free-model-1" in providers.output
+        audit = cli.invoke(mission_cli, ["audit", "--limit", "5"])
+        assert audit.exit_code == 0
+
+    def test_say_without_text_is_refused(self, cli: CliRunner) -> None:
+        result = cli.invoke(mission_cli, ["say", "conv-1"])
+        assert result.exit_code != 0
