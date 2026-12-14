@@ -88,9 +88,16 @@ on branch `ultron/<mission>` at the current head. The implementer works only
 there. Nothing is allowed to edit the canonical checkout directly: the change
 travels as a patch through CIM, which stages its own tree at the latest head.
 
-Project paths must be real Git repositories inside `ULTRON_PROJECT_ROOT`.
-Dangerous shell patterns are refused, and checks are configured by the human,
-not proposed by a model.
+Project paths must be real Git repositories **inside** `ULTRON_PROJECT_ROOT`.
+The path is resolved first, so `..`, a symlink and a case variant cannot escape;
+an ancestor of the root is refused too, because accepting it would widen the
+scope to everything above. Protected directories (`~/.ssh`, `~/.aws`, the
+OpenUltron key file, and so on) are refused before a worktree is created.
+Dangerous shell patterns are refused, a configured check must match exactly
+(no `pytest && ...` suffix), and checks are configured by the human, not
+proposed by a model. A patch can only name project-relative paths: `..`,
+absolute paths, drive letters and secret files are rejected by the CIM contract
+before anything is applied.
 
 ## Zero spend by default
 
@@ -143,9 +150,20 @@ Both are ordinary SQLite files; back them up together.
 
 At startup the orchestrator requeues jobs that were `running`, marks sessions
 `lost`, and pauses missions that were mid-run so they can be resumed
-deliberately. `GET /api/missions/status` reports the recovery summary. A
-mission resumes from its recorded state; nothing is re-run automatically
-without a queue row.
+deliberately. `GET /api/missions/status` reports the recovery summary.
+`/resume` then queues the job for the recorded stage, not a generic re-run:
+
+| Recorded stage | Queued job |
+|---|---|
+| change integrated, review pending | `review_mission` — the change is **not** integrated again |
+| change submitted, integration pending | `integrate` — the implementer does **not** run again |
+| conflict or failed review revision | `revise_change` in the recorded mode |
+| anything earlier | `run_mission` |
+
+A retried submission whose patch already exists (same SHA-256) is matched to
+the integrated change and resumed, so a crash after submission cannot create a
+second change or fail the mission. An unknown base revision is refused by CIM
+rather than treated as merely stale.
 
 ## Configuration
 
@@ -190,6 +208,7 @@ context large enough for the prompt).
 | POST | `/api/conversations/{id}/audio` | Local audio bytes (wav) to transcribe |
 | POST | `/api/conversations/{id}/speak` | Local TTS for a reply |
 | GET | `/api/conversations/{id}/messages` | Message history |
+| GET | `/ui` | Local mission page (list, detail, controls, create form) |
 
 Writes return 202/201 with the queued message or the mission; the model runs on
 a lane, not on the request thread.
@@ -221,12 +240,32 @@ conversation path, a forced conflict that is revised and accepted on the second
 attempt, the refusal of an identical patch, and the error cases (HTTP 500,
 missing reply). It has run three times back to back with the same result.
 
+## Local web page
+
+`GET /ui` serves one static page from the API process. It lists missions, shows
+the selected mission's tasks, changes and recent audit, and offers approve,
+reject, pause, resume, cancel and a small create form. It calls only the same
+JSON API on the same origin, loads no external resource, and is sent with a
+restrictive Content-Security-Policy and `nosniff`. It has **no login**, so it is
+for a server bound to `127.0.0.1`; `docs/architecture/remote-access.md` records
+the requirements for reaching it from a phone without exposing the machine.
+
 ## Limits, stated plainly
 
 * A real `opencode serve` with a hosted free model has **not** been run on this
   machine. The adapter and the whole mission path around it are proven against
   the stub; the vendor server and its model remain the unverified part. Without
   an eligible model, reasoning is **blocked**, by design.
+* **The implementer is not OS-sandboxed.** It runs in an OpenCode session inside
+  its worktree, and OpenCode executes the model's own tool calls with the
+  user's account. OpenUltron confines what a mission may touch and what may
+  enter the project (worktree, project root, patch contract, CIM-only
+  integration), but it cannot confine an arbitrary shell command the model
+  chooses to run. Configure OpenCode's permissions and use a dedicated account
+  for live missions. This is the largest remaining security gap.
+* Check commands run with a shell in the staging tree, because a check is a
+  human-configured command line. They inherit the environment; do not put
+  secrets in the environment of the server process.
 * Provider, editor and voice integrations are out of scope for a mission run;
   the API and CLI are the surface.
 * The `fake` runtime exists for tests only and is never selected implicitly.

@@ -422,3 +422,153 @@ from a fresh clone of `origin/main` with the same result.
 
 **Revisit when:** a real OpenCode server is available; keep the stub tests and
 add one live contract run.
+
+---
+
+## D-015 A project must be inside the root, never above it
+
+**Date:** 2026-12-14
+**Status:** accepted
+
+**Context:** The security review found that `validate_project_path` accepted a
+path when either side contained the other. A caller could name `C:/Users/me`
+while `ULTRON_PROJECT_ROOT` was `C:/Users/me/Documents`, and the whole profile
+became a mission project.
+
+**Chosen approach:** Only a resolved project path inside the resolved root is
+allowed. The path is resolved with `strict=True` first, so `..`, a symlink and a
+Windows case variant land on their real target before the comparison.
+
+**Why:** Scope is a containment rule, not a hint. An ancestor of the root is
+always a widening, never a legitimate choice.
+
+**Rejected alternatives:** Comparing strings (misses symlinks and case);
+allowing the root itself only (still needs the real path to compare).
+
+**Evidence:** `test_orchestrator_security.py::TestProjectScope`, including the
+regression test for an ancestor, traversal, a symlink and an uppercase Windows
+path. A protected directory is refused by `WorkspaceManager.create`.
+
+**Revisit when:** a second allowed root is needed; add a list, not an exception.
+
+---
+
+## D-016 An approval binds to the scope the user saw
+
+**Date:** 2026-12-14
+**Status:** accepted
+
+**Context:** A high-risk mission waits in `awaiting_user_approval`. A later
+`update_mission` proposal could change the goal, plan or criteria and keep the
+approval, so the user approved one mission and another ran.
+
+**Chosen approach:** `approve()` stores the SHA-256 of goal, plan, criteria,
+project path, priority, risk and permissions in `metadata.approval`. Any later
+scope change is refused (`PolicyViolation`) when an approval exists, and after
+work has started. `update_mission` now also honours `expected_version`, so a
+stale edit is refused instead of overwriting.
+
+**Why:** Approval is evidence about a specific payload. A digest keeps that
+binding without storing a second copy of the plan.
+
+**Rejected alternatives:** Re-approval on every edit (silently drops the
+decision); trusting the model to resend the same plan (a promise, not a check).
+
+**Evidence:** `test_orchestrator_security.py::TestApprovalBinding` asserts the
+change is refused, the plan is unchanged and the digest still matches the
+mission. A rejected mission cannot be approved afterwards.
+
+**Revisit when:** an approval needs to cover a re-planned mission; make that a
+new approval with a new digest.
+
+---
+
+## D-017 Resume continues from the recorded stage
+
+**Date:** 2026-12-14
+**Status:** accepted
+
+**Context:** Recovery paused mid-flight missions, but `/resume` queued a generic
+`run_mission`. A mission paused after integration stopped there, and a mission
+paused before integration re-ran the implementer.
+
+**Chosen approach:** `MissionService.enqueue_run` reads the mission state and
+the CIM record and queues the job for that stage: review, integration, revision
+or implementation. The scheduler refuses to integrate a change twice and
+matches a repeated patch by SHA-256 to the change that already carries it.
+CIM refuses a base revision that does not exist in the project.
+
+**Why:** A restart must not change the plan, duplicate work or accept work that
+was reverted.
+
+**Rejected alternatives:** Re-running the whole pipeline (duplicate commits and
+sessions); resuming only by hand (leaves a stuck mission after a crash).
+
+**Evidence:** `tests/orchestrator/test_orchestrator_recovery.py`: crash after
+integration, crash before integration, an accepted mission retried with the
+same patch, and two store instances claiming one queue row.
+
+**Revisit when:** a stage needs a new side effect; record its checkpoint first.
+
+---
+
+## D-018 The implementer's shell is the remaining boundary gap
+
+**Date:** 2026-12-14
+**Status:** accepted, with a known residual risk
+
+**Context:** OpenUltron confines the project path, refuses dangerous commands,
+runs checks in a staging tree and lets only CIM write to the canonical project.
+The implementer, however, runs in an OpenCode session where the model executes
+its own tool calls with the user's account. A prompt that says "work only inside
+the worktree" is text, not a sandbox.
+
+**Chosen approach:** State the gap plainly and keep the surrounding controls
+strong: a worktree per mission, a project-root containment check, a patch
+contract that cannot escape the repository, CIM-only integration, and a review
+of the integrated diff. Do not pretend the shell is contained. The operator must
+set OpenCode's permission policy and, for untrusted projects, use a dedicated
+account or machine.
+
+**Why:** Claiming a sandbox that does not exist is worse than a documented gap.
+An OS sandbox needs platform-specific work that this mission does not cover.
+
+**Rejected alternatives:** A shell-command scraper for the model's tool calls
+(bypassable); removing the implementer's tools (it could not implement).
+
+**Evidence:** `TestCommandGuard` covers OpenUltron's own guard; the CIM tests
+cover the patch boundary. No test claims the model's shell is contained.
+
+**Revisit when:** a sandbox is available (container, Windows AppContainer or a
+separate account); then add a test that an escape attempt is blocked.
+
+---
+
+## D-019 The local page is static, same-origin and unauthenticated
+
+**Date:** 2026-12-14
+**Status:** accepted
+
+**Context:** The mission asks for a usable interface on desktop and phone
+without an insecure public endpoint.
+
+**Chosen approach:** `GET /ui` returns one static document with inline CSS and
+JavaScript. It calls only the existing JSON API on the same origin, builds text
+with escaping, loads no third-party resource, and is served with a restrictive
+Content-Security-Policy, `nosniff` and `no-referrer`. It adds no endpoint and no
+new authority. The document states that it has no login and must stay on
+`127.0.0.1`.
+
+**Why:** It makes the local control plane usable now without inventing an
+authentication scheme or a tunnel that the mission forbids.
+
+**Rejected alternatives:** A React build (a toolchain for one page); an
+authenticated public endpoint (needs identity, TLS and hosting that cost money
+or credentials).
+
+**Evidence:** `test_orchestrator_api.py::test_the_local_ui_is_served` checks the
+page and its security headers. The phone plan is in
+`docs/architecture/remote-access.md`.
+
+**Revisit when:** remote access is approved; add authentication before binding
+to anything but loopback.

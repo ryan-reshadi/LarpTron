@@ -5,9 +5,9 @@ Canonical checkpoint for the next agent. Update this file at every milestone.
 **Last updated:** 2026-12-14
 **Branch:** `main`
 **Mission:** `docs/OPENULTRON_MISSION.md` (authoritative specification)
-**Working tree:** OpenUltron orchestrator, standalone CIM, tests, docs and
-example configuration are present. Earlier worker/broker milestones are
-committed and unchanged.
+**Working tree:** OpenUltron orchestrator, standalone CIM, tests, docs, a local
+web page and example configuration are present. Earlier worker/broker
+milestones are committed and unchanged.
 
 ## Current phase
 
@@ -16,50 +16,45 @@ committed and unchanged.
   end to end through isolated worktrees, CIM, review and acceptance.
 - Change Integration Manager: **implemented** as the standalone package
   `src/change_integration_manager/` (no `ultron` import).
+- Hardening mission (2026-12-14): permission boundaries, approval binding,
+  recovery continuation and duplicate-patch idempotency were strengthened, and a
+  local web page was added. See `docs/OPENULTRON_DECISIONS.md` D-015…D-019.
 - OpenCode adapter over real HTTP: **proven against a scripted stub server**
   (`tests/orchestrator/stub_opencode.py`) that speaks `/global/health`,
   `POST /session`, `POST /session/{id}/message` and `POST /session/{id}/abort`.
-  A real mission runs through the real adapter, scheduler, worktree, CIM, checks,
-  review and acceptance, including a forced conflict with a revised patch.
-- Live hosted model: **still not exercised on this PC.** No real `opencode
-  serve` and no free hosted model are registered here; the stub replaces the
-  model only. Without an eligible model a mission becomes
-  `blocked_provider_unavailable` by design and does not fall back to local or
-  paid inference.
-- Earlier milestones (worker protocol, broker, approvals, live protocol channel)
-  are unchanged; see `docs/OPENULTRON_DECISIONS.md` and git history.
+- Live hosted model: **still not exercised on this PC.** No real
+  `opencode serve` and no free hosted model are registered here. Without an
+  eligible model a mission becomes `blocked_provider_unavailable` by design.
 
 ## Implemented and verified by tests
 
 | Area | Evidence |
 |---|---|
 | Deterministic core: proposal schema, state machines, versioned tasks, stale-version refusal | `tests/orchestrator/test_orchestrator_core.py` |
-| Command router and command service (status, pause/resume, mute, cancel with confirmation, repeat) with no model call | same file, `TestRouter`/`TestCommandService`; `test_orchestrator_flows.py::TestDeterministicCommands` |
-| Zero-spend policy: free hosted only, local refused, unknown cost refused, paid needs config **and** a stored authorization | `test_orchestrator_core.py::TestProvidersAndCost` |
-| Workspace isolation: real `git worktree`, diff, dirty-workspace protection, project-root policy, command validation | `TestWorkspaces` |
-| Conversation pipeline: remote interpretation, follow-up update of the same task, stale version refusal, newer message supersedes a pending one, replayed message id is not interpreted twice | `test_orchestrator_flows.py::TestTaskExtraction`, `TestConversationIndependence` |
-| Mission pipeline: implement → integrate → review → accept, tasks closed, audit trail, canonical project updated | `TestMissionPipeline::test_a_mission_runs_end_to_end` |
-| Approval gate for high-risk missions; reject and cancel leave the project untouched | `TestMissionPipeline` |
-| Review revision: integrated change reverted, fresh revision from the latest head, second review passes, mission accepted | `test_a_review_revision_reverts_and_retries` |
-| Real HTTP adapter path: stub OpenCode server drives a mission to `accepted`, canonical file present, tree clean, evidence and audit stored | `test_orchestrator_live_stub.py::TestHappyPath` |
-| Real adapter through the natural-language `say` path (supervisor proposal → mission → accepted) | `test_a_message_drives_the_same_pipeline` |
-| Forced mid-mission conflict over real HTTP: CIM conflict report → scheduler revision job → different patch on the new head → `accepted`; the identical patch is refused | `test_a_conflict_is_revised_until_it_integrates` |
-| Adapter contract: per-role session, model ids sent, server error and missing reply reported, never invented | `TestAdapterContract` |
-| No configured checks means the mission fails closed rather than claiming verification | `test_projects_without_checks_are_not_called_verified` |
-| Concurrency: two missions in two workspaces, peak implementation parallelism observed ≥ 2 | `TestConcurrency` |
-| Provider outage: message stays pending-ish, job requeued with backoff, no session created; mission blocked, not failed | `TestProviderOutage` |
-| Recovery: running job requeued, lost session recorded, mid-run mission paused; pending interpretation requeued | `TestRecovery` |
-| Speech: local transcription into the same pipeline, local TTS, mute, honest `unavailable` state, audio never sent to a model | `tests/orchestrator/test_orchestrator_speech_permissions.py` |
-| Permission tiers per role, refusal raises, decisions audited | same file, `TestPermissions` |
-| Durable checkpoints (`workspace_ready`, `change_submitted`, `integrated`, `accepted`) with metadata merges on fresh reads | same file, `TestCheckpoints` |
-| HTTP surface and CLI | `tests/orchestrator/test_orchestrator_api.py` |
-| CIM: validation, duplicate patch refusal, three-way apply, conflict dispatch, revision, checks, review verdicts, recovery, status | `tests/cim` (63 tests) |
-| CIM is standalone | `tests/cim` imports no `ultron`; `pyproject.toml` lists both packages |
+| Project scope: an ancestor of the allowed root, `..` traversal, symlinks and protected directories are refused | `test_orchestrator_security.py::TestProjectScope` |
+| Command guard: exact configured check only, dangerous shell forms refused | `test_orchestrator_security.py::TestCommandGuard` |
+| Approval binds to a scope digest; after approval the goal, plan and criteria cannot change; mission updates are version-checked | `TestApprovalBinding` |
+| Patch contract: traversal, absolute paths, secret files and `.git` are refused before integration | `TestPatchBoundary`, `tests/cim/test_cim_contracts.py` |
+| Restart after integration resumes review and accepts without integrating twice | `test_orchestrator_recovery.py::test_a_crash_after_integration_resumes_review_and_accepts` |
+| Restart between submission and integration resumes integration without re-running the implementer | `test_a_crash_between_submission_and_integration_does_not_reimplement` |
+| A retried duplicate patch is deduplicated, never integrated twice | `test_an_accepted_mission_is_not_integrated_twice` |
+| Two store instances cannot claim the same queue row | `TestQueueClaims` |
+| Follow-ups keep the same task (due date, priority, criteria), cancellation is explicit, ambiguous references are not guessed | `test_orchestrator_followups.py` |
+| Two conversations stay isolated; context survives a restart | `TestConversationIsolation` |
+| Mission pipeline: implement → integrate → review → accept, tasks closed, audit trail | `test_orchestrator_flows.py::TestMissionPipeline` |
+| Review revision: integrated change reverted, fresh revision, second review passes | `test_a_review_revision_reverts_and_retries` |
+| Real HTTP adapter path, `say` path and forced conflict over a scripted server | `test_orchestrator_live_stub.py` |
+| CIM: validation, duplicate refusal, three-way apply, conflicts, revision, checks, recovery | `tests/cim` |
+| CIM file shapes: delete and rename integrate; binary content fails cleanly; missing base revision is refused | `tests/cim/test_cim_file_shapes.py` |
+| CIM stays standalone (no `ultron` import) | `tests/cim`; `pyproject.toml` lists both packages |
+| Speech, permission tiers, durable checkpoints | `test_orchestrator_speech_permissions.py` |
+| HTTP surface, CLI and the local web page | `test_orchestrator_api.py` |
 
-Last full run of the new suites: **193 passed** (`tests/orchestrator` 130 +
-`tests/cim` 63), `ruff check` clean on the new packages.
+Last full run of the new suites: **236 passed, 1 skipped** (`tests/orchestrator`
+169 collected, 1 skipped for symlink privilege; `tests/cim` 68). `ruff check` is
+clean on both packages, the new server module and both test trees.
 
-## End-to-end state (scripted runtime, and scripted HTTP server)
+## End-to-end state
 
 A mission created from a message runs:
 
@@ -71,44 +66,44 @@ A mission created from a message runs:
 5. mission `accepted`, canonical project contains the file, tree clean, audit
    complete.
 
-Two layers cover this path:
-
-- the deterministic suite, with an in-process scripted runtime;
-- the adapter suite (`test_orchestrator_live_stub.py`), where a local stub
-  server answers the documented OpenCode HTTP routes and the real
-  `OpenCodeRuntime` talks to it over TCP. Real missions reach `accepted`, and a
-  forced conflict is revised and accepted on the second attempt.
-
-A real `opencode serve` with a hosted free model has **not** been executed on
-this machine. The adapter is no longer only tested against in-process fakes;
-the remaining unverified part is the vendor server and its model.
+A restart at any stage pauses the mission and records what happened. `/resume`
+queues the job for the recorded stage: review if the change is integrated,
+integration if it was submitted, a revision if the change needs one.
 
 ## Invariants to keep
 
 - No model edits the canonical checkout; the only way into the project is CIM.
+- A project must sit inside `ULTRON_PROJECT_ROOT`; an ancestor of the root is
+  refused. Protected directories are refused before a worktree is created.
+- An approval covers the goal, plan, criteria, project and risk shown to the
+  user. Changing them after approval is refused.
 - Acceptance is recomputed from the store and the change record; no agent can
   approve its own work.
-- Paid inference is off unless authorized twice (configuration + stored row);
-  local inference is always refused.
-- An unknown state, unknown field, missing check or missing revision is an
-  error, never a warning.
+- Paid inference is off unless authorized twice; local inference is always
+  refused.
+- An unknown base revision, unknown state, unknown field, missing check or
+  missing revision is an error, never a warning.
 - `workers/`, `broker/` and their tests keep their public behaviour.
 
 ## Not done / limits
 
-- A real `opencode serve` and a hosted free model are unverified here. The
-  adapter itself is exercised over HTTP against the stub in the test suite.
-- The speech surface accepts transcripts; microphone capture and TTS are not
-  part of this milestone.
-- No desktop panel; the HTTP API and `ultron mission` CLI are the interfaces.
-- Windows service installation for the orchestrator is not implemented; run the
-  API server as usual.
+- A real `opencode serve` and a hosted free model are unverified here.
+- **The implementer's shell is not OS-sandboxed.** OpenUltron confines the
+  project path, the worktree and the route into the project, but the model's own
+  tool calls run with the user's account. Run OpenCode with its own permission
+  settings or a dedicated account before a live mission. See D-018.
+- Checks run with `shell=True` in the staging tree, as configured by the human.
+- The speech surface accepts transcripts; microphone capture is not part of this
+  milestone. No TTS engine is bundled.
+- The web page (`/ui`) is local only and has no login. Do not bind the server to
+  a public interface; see `docs/architecture/remote-access.md`.
+- Windows service installation is not implemented.
 
 ## How to run
 
 ```bash
 export ULTRON_ORCHESTRATOR_RUNTIME=opencode      # needs an OpenCode server
-export ULTRON_PROJECT_CHECKS='"python" -m pytest -q'
+export ULTRON_PROJECT_CHECKS='\"python\" -m pytest -q'
 # ~/.openjarvis/orchestrator-models.json must list a free hosted model
 ultron mission status
 ultron mission create "Add a greeting file" --project /path/to/repo \
@@ -116,5 +111,7 @@ ultron mission create "Add a greeting file" --project /path/to/repo \
 ultron mission show <mission-id>
 ```
 
-See `docs/architecture/openultron.md` and `docs/cim/README.md` for the full
-configuration and API.
+Start the API (`ultron serve`, or the existing server entry point) and open
+`http://127.0.0.1:8000/ui` for the mission list, detail, controls and a small
+create form. See `docs/architecture/openultron.md`,
+`docs/architecture/remote-access.md` and `docs/cim/README.md`.

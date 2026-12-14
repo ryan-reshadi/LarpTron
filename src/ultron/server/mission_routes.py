@@ -10,10 +10,12 @@ from __future__ import annotations
 from typing import Any, Callable, Optional
 
 from fastapi import APIRouter, HTTPException, Request
+from fastapi.responses import HTMLResponse
 from pydantic import BaseModel, Field
 
 from ultron.orchestrator import Orchestrator, get_orchestrator
 from ultron.orchestrator.models import MissionState, OrchestratorError
+from ultron.server.mission_ui import MISSION_UI_HTML
 
 
 class MissionCreate(BaseModel):
@@ -68,6 +70,22 @@ def create_mission_router(
 
     def service() -> Orchestrator:
         return orchestrator_factory()
+
+    @router.get("/ui", response_class=HTMLResponse, include_in_schema=False)
+    async def mission_ui() -> HTMLResponse:
+        """A local, dependency-free page over the documented JSON API."""
+        return HTMLResponse(
+            MISSION_UI_HTML,
+            headers={
+                "Content-Security-Policy": (
+                    "default-src 'self'; script-src 'self' 'unsafe-inline'; "
+                    "style-src 'self' 'unsafe-inline'; img-src 'self' data:; "
+                    "object-src 'none'; base-uri 'none'; frame-ancestors 'none'"
+                ),
+                "X-Content-Type-Options": "nosniff",
+                "Referrer-Policy": "no-referrer",
+            },
+        )
 
     @router.get("/api/missions/status")
     async def status() -> dict[str, Any]:

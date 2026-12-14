@@ -38,6 +38,13 @@ def cli(harness: Harness, monkeypatch: pytest.MonkeyPatch) -> CliRunner:
 
 
 class TestMissionApi:
+    def test_the_local_ui_is_served(self, client: TestClient) -> None:
+        response = client.get("/ui")
+        assert response.status_code == 200
+        assert "OpenUltron" in response.text
+        assert "Content-Security-Policy" in response.headers
+        assert "nosniff" in response.headers["X-Content-Type-Options"]
+
     def test_status_reports_the_control_plane(self, client: TestClient) -> None:
         body = client.get("/api/missions/status").json()
         assert body["runtime"] == "opencode"
