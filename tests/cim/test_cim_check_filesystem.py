@@ -559,6 +559,28 @@ class TestStagingIdentity:
             _remove_link(staging)
             git(repo.path, "worktree", "prune")
 
+    def test_commit_does_not_move_the_head_through_a_swapped_staging_path(
+        self, repo: Repo
+    ) -> None:
+        _, repository = _service(repo, commands=[])
+        staging = _replace_staging_with_link(repo, repository)
+        # A late write through the swapped path lands in the canonical worktree,
+        # as a check that kept a handle open could do.
+        (staging / "app.py").write_text("VALUE = 3\n", encoding="utf-8")
+        base = repo.head()
+        before = _canonical_state(repo)
+        assert "app.py" in before[1]
+        try:
+            with pytest.raises(RepositoryError) as refused:
+                repository.commit(str(staging), "Integrate a late write")
+            assert "inside the canonical project" in str(refused.value)
+            assert repo.head() == base, "the commit must not move the branch"
+            assert _canonical_state(repo) == before, "the commit must change nothing"
+        finally:
+            _remove_link(staging)
+            git(repo.path, "worktree", "prune")
+            git(repo.path, "checkout", "--", "app.py")
+
 
 # -- E. environment regression -----------------------------------------
 
