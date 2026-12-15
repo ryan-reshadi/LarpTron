@@ -288,8 +288,13 @@ the requirements for reaching it from a phone without exposing the machine.
   nothing is integrated, and the staging tree is removed as after any failure.
   `.git/index` and loose objects are not covered, and a write outside the
   canonical project is invisible. The fingerprint covers the check's own run;
-  a check that leaves a background process can write after it. Real
-  confinement needs an OS boundary; see D-018 and D-021.
+  a check that leaves a background process can write after it. Staging is
+  checked again before the patch, every check and the commit, so a link swapped
+  in later is refused rather than followed into the checkout. A check that runs
+  `git branch`, `git worktree add` or `git config` against its own tree changes
+  the shared repository and fails as `refs`, `worktrees` or `config`; use
+  `git init` for throwaway repositories. Real confinement needs an OS boundary;
+  see D-018 and D-021.
 * `ULTRON_CHECK_TIMEOUT` (default 900 s) bounds each check; a timeout stops the
   check's whole process tree, fails the change with
   `required checks failed: <command> (timed out after N s)`, and the staging

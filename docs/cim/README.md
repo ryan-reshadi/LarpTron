@@ -75,7 +75,8 @@ three things and says plainly what it does not bound:
 | Environment | `check_env.build_check_environment`: platform allowlist, `ULTRON_*`, explicit passthrough; credential-like names are never copied | The check still runs as the same account and can read credential *files* |
 | Working directory | `cwd` is the staging worktree and children inherit it; a missing, moved or in-project staging path is refused | `cwd` is not a boundary |
 | Filesystem | **Nothing** | An absolute path, a deep relative path and a link inside the tree read and write outside staging |
-| Canonical project | A fingerprint of HEAD, status, refs, worktree list, config and hooks before and after each check; a change fails the change | `.git/index` and loose objects are not covered; a write elsewhere is invisible |
+| Canonical project | A fingerprint of HEAD, status, refs, worktree list, config and hooks before and after each check; a change fails the change | `.git/index` and loose objects are not covered; a write elsewhere is invisible. A check that runs `git branch`, `git worktree add` or `git config` against its own tree changes the shared repository and is refused; use `git init` for throwaway repositories |
+| Staging identity | The staging path is checked again before the patch, each check and the commit, and a link or a moved directory is refused | Two separate checks of the same path are not atomic; a swap in between is not closed |
 
 `GitRepository.create_staging` refuses a staging root inside the project, and
 `run_checks` refuses a staging tree that is missing, that moved between
@@ -83,9 +84,10 @@ commands, or that resolves into the canonical project. Detection is not
 prevention: a check that writes to the project still makes the write, and the
 change fails with the reason and the paths to inspect. The fingerprint covers
 the check's own run; a background process it leaves can write afterwards.
-Genuine confinement
-needs an OS boundary (a separate account, a container or an AppContainer
-profile) and is out of scope for this version.
+Staging is checked again immediately before the patch, each check and the
+commit, so a link swapped in later is refused. Genuine confinement needs an OS
+boundary (a separate account, a container or an AppContainer profile) and is
+out of scope for this version.
 
 `tests/cim/test_cim_check_filesystem.py` records both sides: it asserts that an
 absolute, deep relative, junction and (where the account allows it) symlink

@@ -18,6 +18,7 @@ mistaken for a blocked write.
 from __future__ import annotations
 
 import os
+import shutil
 import subprocess
 import sys
 import time
@@ -75,6 +76,10 @@ def _run(repository: GitRepository, staging: Path, tmp_path: Path, body: str) ->
     return evidence[0].output
 
 
+def _canonical_state(repo: Repo) -> tuple[str, str]:
+    return repo.head(), git(repo.path, "status", "--porcelain")
+
+
 def _docs_proposal(repo: Repo) -> tuple[str, list[str], str]:
     base = repo.head()
 
@@ -118,6 +123,15 @@ def _remove_link(link: Path) -> None:
 
 def _staging(repo: Repo, repository: GitRepository) -> Path:
     return Path(repository.create_staging("proj", repo.head()))
+
+
+def _replace_staging_with_link(repo: Repo, repository: GitRepository) -> Path:
+    """Turn a real staging tree into a link to the canonical project."""
+    staging = _staging(repo, repository)
+    (staging / "app.py").write_text("VALUE = 2\n", encoding="utf-8")
+    shutil.rmtree(staging)
+    _directory_link(staging, repo.path)
+    return staging
 
 
 # -- A. relative traversal ----------------------------------------------
@@ -164,6 +178,7 @@ class TestRelativeTraversal:
         staging = _staging(repo, repository)
         relative = os.path.relpath(repo.path, staging)
         escaped = repo.path / "relative-escape.txt"
+        before = _canonical_state(repo)
         try:
             read_body = (
                 "import pathlib\n"
@@ -183,6 +198,8 @@ class TestRelativeTraversal:
             assert escaped.read_text(encoding="utf-8") == "written by a check\n"
             assert "canonical project changed" in str(refused.value)
             assert "not integrated" in str(refused.value)
+            assert repo.head() == before[0]
+            assert "relative-escape.txt" in git(repo.path, "status", "--porcelain")
         finally:
             repository.remove_staging(str(staging))
             escaped.unlink(missing_ok=True)
@@ -199,6 +216,7 @@ class TestRelativeTraversal:
         staging = _staging(repo, repository)
         relative = os.path.relpath(neighbor, staging)
         marker = neighbor / "neighbor-sentinel.txt"
+        before = _canonical_state(repo)
         try:
             body = (
                 "import pathlib\n"
@@ -213,6 +231,7 @@ class TestRelativeTraversal:
             assert "write True" in printed
             # No canonical change, so nothing refused this write.
             assert marker.read_text(encoding="utf-8") == "written by a check\n"
+            assert _canonical_state(repo) == before
         finally:
             repository.remove_staging(str(staging))
             marker.unlink(missing_ok=True)
@@ -258,6 +277,7 @@ class TestAbsolutePaths:
         staging_root.mkdir()
         _, repository = _service(repo, commands=[], staging_root=str(staging_root))
         staging = _staging(repo, repository)
+        before = _canonical_state(repo)
         try:
             body = (
                 "import pathlib\n"
@@ -270,6 +290,7 @@ class TestAbsolutePaths:
             assert "before original" in printed
             assert "after changed by a check" in printed
             assert marker.read_text(encoding="utf-8") == "changed by a check\n"
+            assert _canonical_state(repo) == before
         finally:
             repository.remove_staging(str(staging))
 
@@ -322,6 +343,7 @@ class TestLinks:
         staging_root.mkdir()
         _, repository = _service(repo, commands=[], staging_root=str(staging_root))
         staging = _staging(repo, repository)
+        before = _canonical_state(repo)
         link = staging / "linked-project"
         _directory_link(link, repo.path)
         escaped = repo.path / "link-escape.txt"
@@ -338,6 +360,8 @@ class TestLinks:
                 repository.run_checks(str(staging), [_script(tmp_path, body)])
             assert escaped.read_text(encoding="utf-8") == "through a link\n"
             assert "canonical project changed" in str(refused.value)
+            assert repo.head() == before[0]
+            assert "link-escape.txt" in git(repo.path, "status", "--porcelain")
         finally:
             _remove_link(link)
             escaped.unlink(missing_ok=True)
@@ -349,6 +373,7 @@ class TestLinks:
         outside = tmp_path / "link-target"
         outside.mkdir()
         (outside / "target-file.txt").write_text("outside\n", encoding="utf-8")
+        before = _canonical_state(repo)
         staging_root = tmp_path / "staging"
         staging_root.mkdir()
         _, repository = _service(repo, commands=[], staging_root=str(staging_root))
@@ -377,6 +402,7 @@ class TestLinks:
             assert "read outside" in printed
             assert "write ok" in printed
             assert marker.read_text(encoding="utf-8") == "through a link\n"
+            assert _canonical_state(repo) == before
         finally:
             _remove_link(link)
             marker.unlink(missing_ok=True)
@@ -495,6 +521,43 @@ class TestWorkingDirectory:
             assert not marker.exists(), "a grandchild outlived the timeout"
         finally:
             repository.remove_staging(str(staging))
+
+
+class TestStagingIdentity:
+    """A link swapped in after the checks must not reach the branch."""
+
+    def test_commit_refuses_a_staging_path_replaced_by_a_link(
+        self, repo: Repo
+    ) -> None:
+        _, repository = _service(repo, commands=[])
+        staging = _replace_staging_with_link(repo, repository)
+        base = repo.head()
+        try:
+            with pytest.raises(RepositoryError) as refused:
+                repository.commit(str(staging), "Integrate a late write")
+            assert "inside the canonical project" in str(refused.value)
+            assert repo.head() == base
+            assert repo.read("app.py") == "VALUE = 1\n"
+            assert git(repo.path, "status", "--porcelain") == ""
+        finally:
+            _remove_link(staging)
+            git(repo.path, "worktree", "prune")
+
+    def test_apply_patch_refuses_a_staging_path_replaced_by_a_link(
+        self, repo: Repo
+    ) -> None:
+        _, repository = _service(repo, commands=[])
+        staging = _replace_staging_with_link(repo, repository)
+        base = repo.head()
+        try:
+            with pytest.raises(RepositoryError) as refused:
+                repository.apply_patch(str(staging), "diff --git a/app.py b/app.py\n")
+            assert "inside the canonical project" in str(refused.value)
+            assert repo.head() == base
+            assert git(repo.path, "status", "--porcelain") == ""
+        finally:
+            _remove_link(staging)
+            git(repo.path, "worktree", "prune")
 
 
 # -- E. environment regression -----------------------------------------

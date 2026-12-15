@@ -608,8 +608,8 @@ fresh project code); `subprocess.run(timeout=...)` alone (leaves children).
 **Evidence:** `tests/cim/test_cim_check_isolation.py` proves a secret value in
 the parent is absent from the check's environment and output, an allowlisted and
 a passthrough name are visible, a secret-named passthrough is refused, the cwd
-is the staging tree, the source checkout is not reachable relatively, and a
-sleeping check fails with a timeout reason while the canonical head, files and
+is the staging tree, a few `..` levels from it do not reach the source checkout
+(a deep constructed relative path does; see D-021), and a sleeping check fails with a timeout reason while the canonical head, files and
 tree stay unchanged and the staging directory is empty.
 
 **Revisit when:** checks need a network policy or an OS sandbox; that is a larger
@@ -636,7 +636,11 @@ canonical repository without ever naming its worktree.
 process boundary can enforce, and detect the rest where it matters:
 
 * refuse a staging root inside the project, and a staging tree that is missing,
-  has moved between commands, or resolves into the canonical project;
+  has moved between commands, resolves into the canonical project or contains
+  it;
+* check the staging path again at each write (`apply_patch`, every check,
+  `commit`), so a link swapped in after creation cannot redirect a write into
+  the checkout;
 * fingerprint the canonical project before and after every check (`HEAD`,
   `git status`, refs, worktree list, `.git/config`, `.git/hooks`) and fail the
   change, without integrating, when any of them changed;
@@ -651,6 +655,19 @@ the staging tree. An AppContainer profile would also need read access to the
 interpreter, the virtual environment and TEMP, and the project would still sit
 inside the same profile; that is a permission redesign, not a wrapper.
 
+**What each mechanism can and cannot guarantee:**
+
+| Mechanism | Guarantee | Why it is not confinement |
+|---|---|---|
+| `cwd` | The starting directory only | Any absolute path, a `../..` chain of the right depth, or a link inside the tree leaves it |
+| Environment allowlist | No inherited credential values | It changes no file permission; credential files stay readable |
+| Process group and tree kill | The lifetime of the processes a check starts | It stops nothing while the check runs, and a background child can outlive a passing check |
+| Python wrapper or command validation | It can choose the directory and refuse a string | It runs with the same token; code builds paths at runtime, and string checks are bypassable |
+| Windows job object | Process lifetime and resource limits | No filesystem boundary |
+| NTFS deny ACE | A real boundary for a distinct identity | The account that writes staging also runs CIM; denying it denies CIM too |
+| Restricted token (`CreateRestrictedToken`) | A real boundary when it can be launched | Needs `SeAssignPrimaryTokenPrivilege`, which a normal user does not hold, or an impersonation path; needs a native launcher outside `subprocess`; needs read grants for the interpreter, the virtual environment and TEMP |
+| AppContainer (lowbox token) | Default-deny with an explicit ACL grant on staging | Needs a `STARTUPINFOEX` launch path and read grants for the interpreter, the virtual environment, system DLLs and TEMP, while the project stays in the same profile; a partial version fails silently, so it was not attempted here |
+
 **Rejected alternatives:** A command-string scraper for absolute paths
 (bypassable, and the mission forbids a fake sandbox); copying the check into a
 clone (the mission preserves the worktree model, and a clone is just as
@@ -663,7 +680,22 @@ write **succeed**, and that a change that writes the canonical worktree, config,
 refs or a hook is detected and fails. The symlink test is skipped on this
 Windows account (`WinError 1314`); the junction test covers the same property.
 `tests/cim/test_cim_check_isolation.py` keeps the environment and
-working-directory guarantees.
+working-directory guarantees. `TestStagingIdentity` replaces a staging tree with
+a junction to the project after the checks and asserts that `commit` and
+`apply_patch` refuse it and that the canonical head, file and status stay
+unchanged.
+
+**Known behaviour change:** a check that runs `git branch`, `git worktree add`
+or `git config` against its own worktree writes into the shared repository (refs,
+the worktree registry or config) and now fails as `refs`, `worktrees` or
+`config`. A check that needs throwaway repositories should create them with
+`git init`.
+
+**Late writes:** a check that leaves a background process can still write after
+its fingerprint. The staging path is verified again before `apply_patch` and
+`commit`, so a link swapped in after the last check is refused instead of
+committing to the branch; a background process that commits on its own is caught
+by the head comparison before the fast-forward.
 
 **Revisit when:** an OS boundary is available. Then add a test that an escape
 attempt is denied, and the fingerprint becomes a backstop instead of the

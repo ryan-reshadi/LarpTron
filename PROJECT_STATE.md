@@ -39,12 +39,13 @@ milestones are committed and unchanged.
 | Project scope: an ancestor of the allowed root, `..` traversal, symlinks and protected directories are refused | `test_orchestrator_security.py::TestProjectScope` |
 | Command guard: exact configured check only, dangerous shell forms refused | `test_orchestrator_security.py::TestCommandGuard` |
 | Checks run with a minimal environment: a server secret is absent from the child's environment and output; allowlisted, `ULTRON_*` and passthrough names are visible | `tests/cim/test_cim_check_isolation.py::TestCheckEnvironment`, `TestEnvironmentBuilder` |
-| A check runs in the staging tree; a relative path cannot reach the source checkout | `TestCheckWorkingDirectory` |
+| A check starts in the staging tree, and `..`/`../..` do not reach the source checkout; a computed deep relative path does, which the reach row below records as a limit | `TestCheckWorkingDirectory`, `test_cim_check_filesystem.py::TestWorkingDirectory` |
 | A hanging check is stopped (whole process tree) and fails the change with `timed out after N s`; canonical head/files unchanged; staging removed | `TestCheckTimeout`, `test_cim_check_filesystem.py::TestWorkingDirectory::test_the_timeout_stops_the_whole_process_tree` |
 | A check cannot start in the canonical project: a missing staging tree, a staging path that resolves into the project, a staging root inside the project and a staging tree that moves between commands are refused | `test_cim_check_filesystem.py::TestWorkingDirectory`, `TestLinks` |
 | Reach measured: `..` alone does not find the project, while a computed deep relative path, an absolute path, a junction and (where the account allows it) a symlink do reach it, for both reading and writing — the tests assert that the access **succeeded** | `TestRelativeTraversal`, `TestAbsolutePaths`, `TestLinks` |
 | A check that changes the canonical worktree, config, refs or hooks is detected, the change fails with `the canonical project changed` and nothing is integrated | `TestCanonicalIntegrity`, `TestAbsolutePaths` |
 | A read-only check of the canonical project still integrates | `TestCanonicalIntegrity::test_a_read_only_check_still_integrates` |
+| A staging path replaced by a link to the project after the checks is refused by `apply_patch` and `commit`; canonical head, file and status stay unchanged | `TestStagingIdentity` |
 | Passthrough and timeout settings reach the CIM from the orchestrator configuration | `test_orchestrator_security.py::TestCheckConfinement` |
 | Approval binds to a scope digest; after approval the goal, plan and criteria cannot change; mission updates are version-checked | `TestApprovalBinding` |
 | Patch contract: traversal, absolute paths, secret files and `.git` are refused before integration | `TestPatchBoundary`, `tests/cim/test_cim_contracts.py` |
@@ -63,8 +64,8 @@ milestones are committed and unchanged.
 | Speech, permission tiers, durable checkpoints | `test_orchestrator_speech_permissions.py` |
 | HTTP surface, CLI and the local web page | `test_orchestrator_api.py` |
 
-Last full run of the new suites: **270 passed, 2 skipped** (`tests/orchestrator`
-172 collected, 1 skipped; `tests/cim` 100 collected, 1 skipped). Each skip is a
+Last full run of the new suites: **272 passed, 2 skipped** (`tests/orchestrator`
+172 collected, 1 skipped; `tests/cim` 102 collected, 1 skipped). Each skip is a
 symbolic link that this Windows account cannot create (`WinError 1314`); a
 junction covers the same property on this platform. `ruff check` is clean on
 both packages, the new server module and both test trees.

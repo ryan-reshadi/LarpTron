@@ -19,6 +19,7 @@ import os
 import re
 import shutil
 import signal
+import stat
 import subprocess
 import tempfile
 import time
@@ -50,6 +51,20 @@ def _inside(path: str | Path, parent: str | Path) -> bool:
     if child == base:
         return True
     return child.startswith(base.rstrip("\\/") + os.sep)
+
+
+def _is_link(path: Path) -> bool:
+    """True for a symbolic link or a Windows junction. Never follows it."""
+    try:
+        info = os.lstat(path)
+    except OSError:
+        return False
+    if os.path.islink(path):
+        return True
+    return bool(
+        getattr(info, "st_file_attributes", 0)
+        & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
+    )
 
 
 def _kill_process_tree(process: subprocess.Popen) -> None:
@@ -217,6 +232,9 @@ class GitRepository:
     def apply_patch(self, staging_path: str, patch: str) -> PatchOutcome:
         if not patch.strip():
             return PatchOutcome(ok=False, detail="the patch is empty")
+        # A link swapped in after staging was created must not redirect the
+        # patch into the canonical checkout.
+        resolved = str(self._verified_staging(staging_path))
         # Binary mode: a text-mode write would turn LF into CRLF on Windows and
         # the patch would no longer match an LF working tree.
         handle = tempfile.NamedTemporaryFile("wb", suffix=".patch", delete=False)
@@ -225,7 +243,7 @@ class GitRepository:
             handle.close()
             completed = self._run(
                 ["apply", "--3way", "--whitespace=nowarn", handle.name],
-                cwd=staging_path,
+                cwd=resolved,
                 check=False,
             )
         finally:
@@ -235,7 +253,7 @@ class GitRepository:
                 pass
         detail = f"{completed.stdout}\n{completed.stderr}".strip()
         if completed.returncode == 0:
-            files = self._changed_files(staging_path)
+            files = self._changed_files(resolved)
             return PatchOutcome(ok=True, files=files, detail=detail)
         conflicts: list[str] = []
         for line in detail.splitlines():
@@ -255,9 +273,12 @@ class GitRepository:
         return files
 
     def commit(self, staging_path: str, message: str) -> str:
-        self._run(["add", "-A"], cwd=staging_path)
+        # Verified again directly before Git writes: a staging tree replaced by
+        # a link to the project would otherwise commit onto the branch.
+        resolved = str(self._verified_staging(staging_path))
+        self._run(["add", "-A"], cwd=resolved)
         staged = self._run(
-            ["diff", "--cached", "--name-only"], cwd=staging_path
+            ["diff", "--cached", "--name-only"], cwd=resolved
         ).stdout.strip()
         if not staged:
             raise RepositoryError("there is nothing to commit in the staging tree")
@@ -272,15 +293,26 @@ class GitRepository:
                 "-m",
                 message[:2000] or "Integrate a change proposal",
             ],
-            cwd=staging_path,
+            cwd=resolved,
         )
-        revision = self._run(["rev-parse", "HEAD"], cwd=staging_path).stdout.strip()
+        revision = self._run(["rev-parse", "HEAD"], cwd=resolved).stdout.strip()
         if not _SHA.match(revision):
             raise RepositoryError(f"unexpected commit id {revision!r}")
         return revision
 
     def remove_staging(self, staging_path: str) -> None:
         if not staging_path:
+            return
+        path = Path(staging_path)
+        if _is_link(path):
+            # Never follow a link here: removing it must not touch its target.
+            try:
+                os.rmdir(path)
+            except OSError:
+                try:
+                    path.unlink()
+                except OSError:
+                    pass
             return
         project = self._project_for_staging(staging_path)
         if project:
@@ -404,31 +436,53 @@ class GitRepository:
         }
 
     def _check_workspace(self, staging_path: str) -> tuple[Path, str]:
-        """Resolve the staging tree and the project a check would run against.
+        """Resolve a staging tree that is safe to write to.
 
-        Fails closed: the check must start in a real directory that is a
-        worktree of a known project, and that directory must not be the project
-        itself or sit inside it.
+        Fails closed: the path must be a real directory that is a worktree of a
+        known project, and it must not be the project, sit inside it, or contain
+        it. Every operation that writes to staging uses this check, so a link
+        swapped in later cannot redirect a write into the canonical checkout.
         """
         staging = Path(staging_path)
         if not staging.is_dir():
             raise RepositoryError(
-                f"the staging tree {staging_path} does not exist; "
-                "refusing to run a check"
+                f"the staging tree {staging_path} does not exist; refusing to use it"
             )
         resolved = staging.resolve()
         project = self._project_for_staging(str(resolved))
         if not project:
             raise RepositoryError(
                 f"the staging tree {resolved} is not a worktree of a known "
-                "project; refusing to run a check"
+                "project; refusing to use it"
             )
         if _inside(resolved, project):
             raise RepositoryError(
                 f"the staging tree {resolved} resolves inside the canonical "
-                f"project {project}; refusing to run a check there"
+                f"project {project}; refusing to use it there"
+            )
+        if _inside(project, resolved):
+            raise RepositoryError(
+                f"the staging tree {resolved} contains the canonical project "
+                f"{project}; refusing to use it"
             )
         return resolved, project
+
+    def _verified_staging(self, staging_path: str) -> Path:
+        resolved, _ = self._check_workspace(staging_path)
+        return resolved
+
+    def _assert_staging_identity(self, staging_path: str, resolved: Path) -> None:
+        if not Path(staging_path).is_dir():
+            raise RepositoryError(
+                f"the staging tree {staging_path} disappeared during the "
+                "checks; refusing to continue"
+            )
+        current = Path(staging_path).resolve()
+        if current != resolved:
+            raise RepositoryError(
+                f"the staging tree moved from {resolved} to {current} during "
+                "the checks; refusing to continue"
+            )
 
     def _refuse_if_project_changed(
         self, before: Mapping[str, str], project: str
@@ -472,17 +526,7 @@ class GitRepository:
         )
         evidence: list[TestEvidence] = []
         for command in commands:
-            if not Path(staging_path).is_dir():
-                raise RepositoryError(
-                    f"the staging tree {staging_path} disappeared during the "
-                    "checks; refusing to run the next check"
-                )
-            current = Path(staging_path).resolve()
-            if current != resolved:
-                raise RepositoryError(
-                    f"the staging tree moved from {resolved} to {current} "
-                    "during the checks; refusing to run the next check"
-                )
+            self._assert_staging_identity(staging_path, resolved)
             started = time.monotonic()
             process = subprocess.Popen(  # noqa: S602 - configured project checks
                 command,
@@ -519,6 +563,7 @@ class GitRepository:
                 )
             )
             self._refuse_if_project_changed(before, project)
+        self._assert_staging_identity(staging_path, resolved)
         return evidence
 
 
