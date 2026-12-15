@@ -50,6 +50,19 @@ milestones are committed and unchanged.
   Magnitude on loopback** with Nemotron 3.5 Bolt E4B Q4_K_M. The prompt template
   is stored at `src/ultron/orchestrator/prompts/LOCAL_INTERPRETATION_PROMPT.md`;
   see `docs/architecture/local-interpretation.md`.
+- Unified Work Item / Agent Run rewrite (2026-12-15): **implemented**. One
+  canonical `work_items` table holds both to-dos and runnable work; only
+  runnable items create an `agent_runs` record (legacy `missions` table and
+  `/api/missions` aliases stay for compatibility). Conversation messages and
+  `/ultron` voice share the same orchestrator conversation. Non-task messages
+  get a short local Nemotron answer without creating work or calling a cloud
+  model. Canonical routes live under `/api/work-items`, `/api/runs`,
+  `/api/notifications`, `/api/local-model`, `/api/status`, `/api/providers`,
+  `/api/audit` and `/api/conversations`. The slim server
+  `ultron.server.orchestrator_app` serves the built SPA and local speech
+  routes (`/v1/ultron/voice/info`, `/v1/ultron/speak`,
+  `/v1/speech/transcribe`, `/v1/speech/health`, `/v1/speech/tts/health`) with
+  no cloud fallback; the embedded `/ui` page was removed.
 - Background work and completion notices (2026-12-15): mission requests return
   an immediate acknowledgement and leave the conversation open for new prompts.
   Each terminal mission persists one bounded completion packet, one durable
@@ -117,10 +130,28 @@ the new server module and both test trees. After the background notification
 audit, `tests/orchestrator`, `tests/cim` and `tests/server/test_ultron_local_mode.py`
 passed together (**430 passed, 3 skipped**; the skips are two platform symlink
 cases and the opt-in live test in the default run), and the focused notification
-suite passed (**17 passed**). The live Magnitude + Nemotron 3.5 Bolt smoke test
-passed both utterances, and the six-case live benchmark passed 6/6 schema and
-semantic cases with 0 duplicate/invented operations (`ok: true`). `ruff check`
-is clean and the local prompt template is unchanged.
+suite passed (**17 passed**). After the Work Item / Agent Run rewrite and audit hardening, the full
+suites passed: `tests/orchestrator` **325 passed, 2 skipped**; `tests/cim` plus
+`tests/server` **655 passed, 1 skipped**; the frontend Vitest suite **136
+passed** (27 files) and `npm run build` succeeded; `ruff check` is clean. The
+opt-in live Magnitude + Nemotron 3.5 Bolt smoke test passed, and the six-case
+live benchmark passed 6/6 schema and semantic cases with 0 duplicate/invented
+operations (`ok: true`, 1486.3 average prompt tokens, 21.789 s average total
+latency, 9.606 s average time to first token). Live smoke on the slim server
+verified `/health`, SPA routes `/`, `/ultron`, `/dashboard`, `/ui` 404, local
+Piper TTS WAV output, immediate acknowledgement, a non-task local answer with
+zero Work Items/Runs, and a tracked to-do that stays non-runnable. Audit fixes
+added local-only speech enforcement, project-path validation for to-dos and
+runnable toggles, default-project resolution, recovery from blocked-permission
+runs, scope locking once a run exists, retryable items after cancelled or
+rejected runs, barge-in pause preservation, new-chat creation without a
+mounted chat view, the slim navigation palette, and legacy route redirects;
+the focused regressions are in `test_audit_regressions.py` and
+`speechController.test.ts`. Live smoke also verified `/api/workspace/default`,
+rejection of `C:/Windows` (409), resolution of a runnable item without a path
+to the default Git project, Piper/Kokoro-local TTS health, honest local STT
+unavailability, Dashboard project-path edit plus Retry run, and `/agents`
+redirecting to `/dashboard`.
 
 ## End-to-end state
 
@@ -149,8 +180,9 @@ integration if it was submitted, a revision if the change needs one.
   user. Changing them after approval is refused.
 - Acceptance is recomputed from the store and the change record; no agent can
   approve its own work.
-- Paid inference is off unless authorized twice; local inference is always
-  refused.
+- Zero-cost only: hosted models must be `cost_class: "free"`; paid, unknown
+  and local reasoning providers are refused. Paid authorization env/DB/API
+  paths were removed.
 - An unknown base revision, unknown state, unknown field, missing check or
   missing revision is an error, never a warning.
 - `workers/`, `broker/` and their tests keep their public behaviour.
@@ -197,13 +229,14 @@ integration if it was submitted, a revision if the change needs one.
   what each one would guarantee on this host.
 - The speech surface accepts transcripts; microphone capture is not part of this
   milestone. No TTS engine is bundled.
-- Local interpretation latency on this PC is about 15.2 s average for six
-  cases (8.1 s time to first token, ~1189 prompt tokens); the 487-token / 5 s /
-  2 s targets are not met. The stored template alone is 661 tokens and the
-  template plus schema floor is 1067 tokens. Schema and semantic accuracy were
-  6/6 with 0 duplicate or invented operations.
-- The web page (`/ui`) is local only and has no login. Do not bind the server to
-  a public interface; see `docs/architecture/remote-access.md`.
+- Local interpretation latency on this PC is about 16.9-21.8 s average for six
+  cases (8.2-9.6 s time to first token, ~1482-1486 prompt tokens); the
+  487-token / 5 s / 2 s targets are not met. The stored template alone is 832
+  tokens and the template plus schema floor is 1212 tokens. Schema and semantic
+  accuracy were 6/6 with 0 duplicate or invented operations.
+- The web UI (served at `/` and `/ultron` by `orchestrator_app`) is local only
+  and has no login. Do not bind the server to a public interface; see
+  `docs/architecture/remote-access.md`. The old embedded `/ui` route returns 404.
 - Windows service installation is not implemented.
 
 ## How to run
@@ -237,7 +270,17 @@ ultron mission create "Add a greeting file" --project /path/to/repo \
 ultron mission show <mission-id>
 ```
 
-Start the API (`ultron serve`, or the existing server entry point) and open
-`http://127.0.0.1:8000/ui` for the mission list, detail, controls and a small
-create form. See `docs/architecture/openultron.md`,
+The launcher starts the slim API
+(`.venv/Scripts/python.exe -m ultron.server.orchestrator_app`) and opens the
+built SPA. The shared `/` Chat and `/ultron` voice HUD use the same
+orchestrator conversation through `/api/conversations/...`; `/dashboard` shows
+Work Items, Agent Runs, approvals, completion notifications with executive
+summaries and the pause/resume speech control, `/settings` shows the zero-cost
+policy, providers and local Nemotron/speech status, and `/logs` reads
+`/api/audit`. A slow reply first shows “Working on it, I'll get back to you in
+a second.”; barge-in pauses speech in place (Dashboard/HUD Resume or “keep
+going with your explanation” resumes it). The reviewer must return a non-empty
+`executive_summary`, stored in the completion packet and notification body.
+
+See `docs/architecture/openultron.md`, `docs/architecture/local-interpretation.md`,
 `docs/architecture/remote-access.md` and `docs/cim/README.md`.

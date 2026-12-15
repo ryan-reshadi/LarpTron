@@ -23,10 +23,18 @@ Free cloud models when they're faster, a local model when you're offline, and yo
 
 </div>
 
-> **This spinoff runs local-first.** Ollama (`qwen2.5-coder:7b`) is the only inference provider
-> until you opt in to the cloud, and the risky tool groups (email, files, browser, desktop, screen,
-> clipboard, power) are off. Steps 1 and 2 are all you need for that. Steps 3 to 5 add the cloud
-> path and are optional. The per-machine setup notes are kept out of this repository.
+> **OpenUltron rewrite (2026-12-15): local Nemotron + OpenCode, zero cost only.**
+> The orchestrator now uses one canonical **Work Item / Agent Run** model and a shared
+> `/` Chat and `/ultron` voice UI. Magnitude on `127.0.0.1:10100` with NVIDIA Nemotron 3.5
+> Bolt interprets messages; non-task messages get a short local answer with no work item and
+> no cloud call. Only runnable Work Items start Agent Runs. Paid/unknown models and local
+> reasoning providers are refused, and cloud/paid speech fallbacks were removed; voice uses
+> local Piper/Kokoro and local Whisper. The reviewer writes a short executive summary for
+> every completion notification. Barge-in pauses speech in place; resume from the HUD or
+> Dashboard button, or say “keep going with your explanation”. The old embedded `/ui` page
+> was removed; start everything with `Start Ultron.cmd`. The older sections below that
+> mention Ollama or cloud providers are legacy and are not part of the zero-cost path.
+> See `PROJECT_STATE.md` and `docs/architecture/local-interpretation.md`.
 
 > **Standing on the shoulders of giants.** This spinoff starts from **[Open Ultron](https://github.com/codeWithNitish01/OpenUltron)**, which is built on **[OpenJarvis](https://github.com/open-jarvis/OpenJarvis)**, the local-first personal AI framework by **Jon Saad-Falcon, Avanika Narayan and the team at Stanford's [Hazy Research](https://hazyresearch.stanford.edu/) and [Scaling Intelligence Lab](https://scalingintelligence.stanford.edu/)** ([paper](https://arxiv.org/abs/2605.17172) · [project site](https://openjarvis.stanford.edu/)). All of the agent, memory, skills and eval machinery is theirs. Open Ultron adds the voice assistant on top, and LarpTron changes it to local-first. Please go star **[OpenJarvis](https://github.com/open-jarvis/OpenJarvis)** and **[Open Ultron](https://github.com/codeWithNitish01/OpenUltron)** too. Full credits [below](#credits).
 

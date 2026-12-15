@@ -44,14 +44,33 @@ provider-neutral (`LocalModelProvider`); the configured provider is Magnitude
 Model output is always untrusted data. The model never writes to the store
 directly and never edits project files.
 
-## Background work, completion notices and follow-ups
+## Work Items, Agent Runs and non-task answers
 
-Creating a mission is accepted as background work on the existing scheduler
-lanes. The conversation reply acknowledges it immediately ("I'm working on
-this in the background...") and does not wait for the mission. Normal task or
-no-op prompts get no background acknowledgement. The interactive lane stays
-available while implementation, integration and review run, and separate
-missions run concurrently in their own worktrees.
+One canonical contract separates conversation, retrieval and execution:
+
+* The model output is strictly `intent`, `operations`, `answer`,
+  `clarification_required`, `clarification_question`. Intents are
+  `create_work_item`, `update_work_item`, `cancel_work_item`, `mixed`, `answer`
+  and `clarify`.
+* A non-task message gets a short local Nemotron `answer` (outcome `answered`):
+  no work item is created, no Agent Run starts and no cloud model is called.
+* Task messages create or update a Work Item. `runnable` decides execution:
+  ordinary to-dos stay tracked with no Agent Run; only runnable work items
+  create runs, and retries or follow-ups create additional runs for the same
+  item.
+* Work Item scope changes are blocked after approval or once a run starts.
+
+## Immediate acknowledgement, background work and completion notices
+
+A slow reply is acknowledged immediately with **“Working on it, I'll get back
+to you in a second.”** before interpretation or a run continues; `/` Chat and
+`/ultron` voice both show it and keep the conversation open. A run is accepted
+as background work on the existing scheduler lanes. In the Work Item model,
+creating a runnable item can start an Agent Run; creating a plain to-do does
+not. The interactive lane stays available while implementation, integration
+and review run, and separate runs execute concurrently in their own worktrees.
+The reviewer returns a required non-empty `executive_summary`, which is stored
+in the completion packet and the notification body.
 
 When a mission reaches a terminal state (`accepted`, `failed`, `cancelled` or
 `rejected`), `notifications.ensure_terminal_notification` persists one bounded
@@ -92,16 +111,46 @@ match, the same one-question clarification rule applies. Active and completion
 follow-ups work after a process restart because they read only persisted
 missions, notifications and packets.
 
-Notification API:
+Canonical API:
 
-* `GET /api/conversations/{id}/notifications?unread_only=&limit=`
-* `POST /api/conversations/{id}/notifications/{notification_id}/read`
-* `GET /api/notifications?conversation_id=&unread_only=&limit=`
-* `GET /api/missions/{mission_id}` includes `notifications` and the packet is
-  in `mission.result["completion_packet"]`.
-* `GET /api/missions/status` includes notification totals and unread count.
-* `GET /api/conversations/{id}/messages` also returns the notification message,
-  so a reconnecting client sees it through the existing message channel.
+* `GET/POST /api/conversations`, `GET /api/conversations/{id}`,
+  `POST /api/conversations/{id}/messages` (immediate acknowledgement while
+  pending), plus `/speech`, `/audio` and `/speak`.
+* `GET/POST /api/work-items`, `GET/PATCH/DELETE-like POST /api/work-items/{id}`,
+  `POST /api/work-items/{id}/run`, `POST /api/work-items/{id}/cancel`.
+* `GET /api/runs`, `GET /api/runs/{id}` and approve/reject/cancel/pause/resume.
+  Legacy `/api/missions` aliases remain for compatibility.
+* `GET /api/conversations/{id}/notifications?unread_only=&limit=`,
+  `POST /api/conversations/{id}/notifications/{notification_id}/read`,
+  `GET /api/notifications?conversation_id=&unread_only=&limit=`,
+  `POST /api/notifications/{notification_id}/read`.
+* `GET /api/status`, `/api/providers`, `/api/local-model?probe=true`,
+  `/api/workspace/default` (project root, default Git project and runtime),
+  `/api/audit`, `/api/lanes`, `/api/states`; the legacy health/info paths are
+  available under `/api/missions/...`.
+* Work Item policy applies to to-dos and runs alike: any supplied project path
+  must be inside `ULTRON_PROJECT_ROOT`, a runnable item needs an existing Git
+  repository (explicit path, conversation path, `ULTRON_DEFAULT_PROJECT`, or a
+  Git project root), and changing `runnable` revalidates the stored path.
+  Once an item has an Agent Run, its scope fields are locked; only
+  `project_path` can be corrected while the latest run is recoverably
+  `blocked_permission` or `failed` without approval, and the blocked run is
+  updated before the retry. `blocked_permission` runs do not block a fresh
+  run, and cancelling or rejecting a run leaves the Work Item open for retry
+  while cancelling the Work Item itself keeps it cancelled.
+* Local speech endpoints on the slim server: `GET /v1/ultron/voice/info`,
+  `POST /v1/ultron/speak` (Piper/Kokoro local WAV only),
+  `POST /v1/speech/transcribe` (local Whisper), `GET /v1/speech/health` and
+  `GET /v1/speech/tts/health` (`cloud: false`). The built frontend is served at
+  `/` with `/ultron` voice HUD, `/dashboard`, `/settings` and `/logs`; embedded
+  `/ui` returns 404.
+* Barge-in in `/ultron` truly pauses speech (the current sentence keeps its
+  playback offset and the remaining queue stays intact). Resume through the HUD
+  or Dashboard button, or say “keep going with your explanation”. Paid/cloud
+  voice fallbacks were removed.
+
+`GET /api/conversations/{id}/messages` also returns the notification message,
+so a reconnecting client sees it through the existing message channel.
 
 ## Configuration
 
@@ -161,19 +210,30 @@ placeholder-looking string inside the user's utterance is preserved verbatim.
   status reporting after restart, follow-ups from retained data after restart
   (including missing details and ambiguous jobs), natural-language follow-ups,
   local-mode follow-ups without a model call, and the notification API.
+* `tests/orchestrator/test_audit_regressions.py` covers runnable work items
+  without a resolvable project, explicit/default Git projects, to-do and
+  legacy-bad paths outside the root, `WorkspaceManager` allowed-root
+  enforcement, awaiting-approval scope locking, blocked-permission path
+  recovery and retry, cancelled/rejected-run retryability, and local-only
+  speech with cloud keys and TTS opt-in present.
 
-### Current measured results (2026-12-15, final lean pass)
+### Current measured results (2026-12-15, Work Item contract)
 
 Hardware: the configured Magnitude server on this PC. Model:
 `hf:nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-4GB/Nemotron-3.5-Bolt-E4B-Q4_K_M.gguf`.
 
-Live six-utterance benchmark:
+Live six-utterance benchmark (final run after the Work Item / Agent Run rewrite):
 
 * **6/6 schema compliant, 6/6 semantically correct**, 0 duplicate or invented
   operations, and `token_split_valid: true`.
-* Average prompt tokens **1190.3**, average total latency **15.909 s**, average
-  time to first token **7.869 s**. Per-case prompt tokens were 1126-1232; the
-  context plus utterance was 59-165 tokens.
+* Average prompt tokens **1486.3**, average total latency **21.789 s**, average
+  time to first token **9.606 s**. Per-case prompt tokens were 1279-1601, total
+  latency 18.422-27.985 s and time to first token 6.860-11.155 s; context plus
+  utterance was 274.3 tokens on average.
+* Two earlier runs on the same day gave the same 6/6 schema, 6/6 semantic and
+  0 duplicate/invented results at 1482.8 and 1482.7 average prompt tokens,
+  16.995 s and 18.437 s average total latency, and 8.224 s and 9.051 s average
+  time to first token.
 
 Prompt token breakdown, measured with Magnitude's own `usage.prompt_tokens`
 (the template baseline has empty context, date/time and utterance; the runtime
@@ -181,20 +241,18 @@ date/time and timezone are counted only in the conversation context):
 
 | Component | Tokens | Share |
 |---|---:|---:|
-| Stored prompt template | 661 | 55.6% |
-| Domain schema | 406 | 34.2% |
-| Conversation context plus utterance (includes runtime date/time) | 123.3 | 10.4% |
+| Stored prompt template | 832 | 56.0% |
+| Domain schema | 380 | 25.6% |
+| Conversation context plus utterance (includes runtime date/time) | 274.3 | 18.5% |
 | Conversation history | 0 | 0% |
-| **Total** | **1190.3** | **100%** |
+| **Total** | **1486.3** | **100%** |
 
-The parts sum exactly to the total. The runtime date/time adds 27 tokens to the
-template baseline (661 to 688) and is counted in the context figure; every case
-context is at least that large.
+The parts sum exactly to the total.
 
-The irreducible template plus schema floor is **1067 tokens (89.8%)**. The stored template alone is **661 tokens**, above the prior compact target of
+The irreducible template plus schema floor is **1212 tokens (81.6%)**. The stored template alone is **832 tokens**, above the prior compact target of
 about 487 prompt tokens. The template is sent unchanged, as the mission
 requires.
- The domain schema is 406 tokens and keeps every required field,
+ The domain schema is 380 tokens and keeps every required field,
 operation form, type and enum; duplicated schema prose was removed. Context is
 bounded and deduplicated: the active, recent and relevant entities are rendered
 once, and no transcript or conversation history is sent.
@@ -212,23 +270,30 @@ invented operations, 0 incorrect ambiguity resolution, under 5 s average total
 latency and under 2 s average time to first token. The schema and semantic
 targets are met; ambiguity resolution is covered by the deterministic test
 suite, not by the six live cases. The latency targets are **not met**.
- At 1126-1230 prompt
-tokens, measured time to first token was 6.68-9.10 s; even the 1067-token floor
-is far above 2 s, and total latency was 11.78-16.99 s. The floor is set by the
-stored template (661 tokens), the required domain schema (406 tokens), and the
-model/hardware throughput. Conversation history is 0 and context is 121.7
-tokens on average, so trimming context cannot close the gap.
+ At 1279-1601 prompt
+tokens, measured time to first token was 6.86-11.16 s; even the 1212-token floor
+is far above 2 s, and total latency was 18.42-27.99 s. The floor is set by the
+stored template (832 tokens), the required domain schema (380 tokens), and the
+model/hardware throughput. Conversation history is 0, so trimming history cannot
+close the gap.
 
-Compared with the earlier lean pass, prompt tokens changed by +1.6 (0.1%) and
-latency by +0.7 s while schema compliance and semantic correctness stayed 6/6.
-The calibration baseline is fully empty, so runtime date/time and rendered
-context count in context instead of template. The live smoke test also passed two sequential utterances (create task, update due date).
-A repeat live smoke test on 2026-12-15 after the notification work passed both
-utterances through Magnitude with the Nemotron 3.5 Bolt id: 1112 and 1152
-prompt tokens, 72 and 90 completion tokens, 17.6 s and 19.8 s elapsed, and
-7.2 s and 7.6 s time to first token. A repeat six-case benchmark on the same
-day passed 6/6 schema and semantics with 0 duplicate/invented operations at
-1190.3 average prompt tokens and 15.909 s average latency.
+The Work Item contract added creation, update and cancellation operations, so
+prompt tokens grew from the earlier mission/task pass (1190.3 average) to
+1486.3 average, with schema compliance and semantic correctness staying 6/6 and
+0 duplicate/invented operations. The calibration baseline is fully empty, so
+runtime date/time and rendered context count in context instead of template.
+The opt-in live smoke test (`test_local_interpretation_live.py`) also passed
+through Magnitude with the Nemotron 3.5 Bolt id. Final post-audit checks
+(2026-12-15): `tests/orchestrator` **325 passed, 2 skipped**, `tests/cim` plus
+`tests/server` **655 passed, 1 skipped**, frontend Vitest **136 passed** (27
+files), `npm run build` succeeded, and `ruff check` is clean. Live smoke on the
+slim server verified `/api/workspace/default` returns `default_project`,
+`C:/Windows` is refused for a to-do with HTTP 409, a runnable item without a
+path resolves the default Git project instead of parking on a permission
+block, TTS health reports Piper or Kokoro, STT health reports local
+`faster-whisper` unavailability honestly, `/ui` is 404, `/agents` redirects to
+`/dashboard`, and the Dashboard exposes project-path editing plus Retry run for
+blocked permission runs.
 The original six benchmark utterances referenced by the mission were not
 present in the repository; the script contains six representative cases and
 records this limitation.

@@ -1,10 +1,38 @@
 # OpenUltron orchestrator
 
-The orchestrator runs long coding missions on this computer. It plans nothing
-itself: a remote model reasons, the orchestrator decides. Every decision —
-which mission runs, which workspace it uses, whether a change enters the
-project, whether a mission is accepted — is deterministic code, recorded in
-SQLite.
+The orchestrator runs long coding missions and tracks everyday work on this
+computer. Chat, voice mode and the API share one conversation and one canonical
+Work Item / Agent Run model. A local Nemotron interpreter turns messages into
+strict proposals; the orchestrator decides what changes. Every decision is
+deterministic code, recorded in SQLite.
+
+## Work Items and Agent Runs
+
+* One `work_items` table holds both ordinary to-dos (`runnable: false`) and
+  runnable work (`runnable: true`). Only a runnable work item starts an Agent
+  Run; ordinary to-dos stay tracked without dispatching anything.
+* Agent Runs are separate from Work Items so one item can have multiple runs
+  and retries. Canonical API: `/api/work-items`, `/api/work-items/{id}`,
+  `/api/work-items/{id}/run`, `/api/runs`, `/api/runs/{id}` with
+  approve/reject/cancel/pause/resume controls. Legacy `/api/missions` routes are
+  aliases over the same Agent Run records.
+* Work item scope changes (title, plan, criteria, project) are refused after
+  approval or after a run starts. Every follow-up or retry creates a new run.
+* The reviewer must return a strict JSON verdict with a non-empty
+  `executive_summary`. It is stored in the completion packet, notification body
+  and follow-up answer.
+
+## Zero cost only
+
+* Only `cost_class: "free"` hosted models may run; paid and unknown entries
+  fail closed.
+* Local reasoning providers (`ollama`, `llama.cpp`, `lmstudio`) are refused
+  even when `cost_class` says free. Local Magnitude/Nemotron is used only for
+  bounded text interpretation.
+* There is no paid authorization path: the env vars, DB table and API were
+  removed. Status reports `Policy: zero_cost_only` and paid inference disabled.
+* With no eligible model the run is `blocked_provider_unavailable`. The scope
+  is not expanded and the run does not silently continue.
 
 ## Roles
 
@@ -131,9 +159,11 @@ The decision for every model is visible in `GET /api/missions/providers` and
   `faster-whisper` backend to turn audio into text, then feeds the transcript
   into the same conversation pipeline. Audio bytes are never stored or sent
   anywhere; only the transcript reaches a model. Optional local TTS reads a
-  reply back, and `/mute` turns that off per conversation. When a backend is
-  missing, `status()["speech"]` says so and the request is refused with the
-  reason — no fake success.
+  reply back, and `/mute` turns that off per conversation. Cloud STT/TTS
+  providers are refused even when cloud API keys or `ULTRON_ALLOW_CLOUD_TTS`
+  are present. When a backend is missing, `status()["stt"]` and
+  `status()["tts"]` say so and the request is refused with the reason — no
+  fake success.
 * **Permissions are code, not prompts.** `orchestrator/permissions.py` gives each
   role a tier: supervisor reads, implementer writes only inside its workspace,
   reviewer reads, integration alone may modify shared state. Every role action
@@ -144,10 +174,14 @@ The decision for every model is visible in `GET /api/missions/providers` and
 
 ## Storage
 
-`~/.openjarvis/orchestrator.db` (WAL) holds conversations, messages, tasks,
-missions, sessions, changes (mirrored from CIM), audit, queue, preferences,
-provider state, paid authorizations and operations. `cim.db` sits beside it.
-Both are ordinary SQLite files; back them up together.
+`~/.openjarvis/orchestrator.db` (WAL, schema v3) holds conversations,
+messages, work items, agent runs (legacy `missions`), sessions, changes
+(mirrored from CIM), audit, queue, preferences, provider state and operations.
+The former paid-authorization table was removed. `cim.db` sits beside it. Both
+are ordinary SQLite files; back them up together. Speech routes use the local
+Piper/Kokoro voice and local Whisper only; the frontend speech queue pauses in
+place on barge-in and resumes from the same sentence position through the HUD
+or Dashboard button, or with “keep going with your explanation”.
 
 ## Recovery
 
