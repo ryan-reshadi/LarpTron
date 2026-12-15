@@ -63,17 +63,25 @@ _REQUIRED_PLACEHOLDERS = frozenset(
 )
 
 
-def render_interpretation_prompt(
-    template: str,
-    *,
-    context: Any,
-    utterance: str,
-    schema: str = ALLOWED_DOMAIN_SCHEMA,
-) -> str:
-    """Inject only the bounded dynamic context into the static template."""
-    values = {
-        "current_datetime": context.current_datetime,
-        "timezone": context.timezone,
+def _compact_timezone(value: str) -> str:
+    words = str(value or "").split()
+    if len(words) > 1 and all(word[:1].isalpha() for word in words):
+        initials = "".join(word[0] for word in words).upper()
+        if len(initials) <= 5:
+            return initials
+    return value
+
+
+def _prompt_values(
+    context: Any, *, utterance: str, schema: str
+) -> dict[str, str]:
+    compact = bool(getattr(context, "compact", False))
+    timezone_value = str(context.timezone)
+    if compact:
+        timezone_value = _compact_timezone(timezone_value)
+    return {
+        "current_datetime": str(context.current_datetime),
+        "timezone": timezone_value,
         "active_entity": context.render_active(),
         "recent_entities": context.render_recent(),
         "pending_clarification": context.render_pending(),
@@ -83,6 +91,50 @@ def render_interpretation_prompt(
         "allowed_domain_schema": schema,
         "user_utterance": str(utterance),
     }
+
+
+def _render_compact_prompt(template: str, values: Mapping[str, str]) -> str:
+    marker = "</USER_UTTERANCE>"
+    head, separator, _ = template.partition(marker)
+    if not separator:
+        raise OrchestratorError(
+            "the interpretation prompt must contain </USER_UTTERANCE> for "
+            "compact mode"
+        )
+    lines = [
+        _PLACEHOLDER_RE.sub(lambda match: values[match.group(1)], head + marker)
+    ]
+    pending = values["pending_clarification"]
+    if pending and pending != "none":
+        lines.extend(("PENDING_CLARIFICATION:", pending))
+    context_parts = [
+        values[name]
+        for name in (
+            "recent_entities",
+            "relevant_entities",
+            "recent_messages",
+            "recent_completions",
+        )
+        if values[name] and values[name] not in {"none", "(none)"}
+    ]
+    if context_parts:
+        lines.append(" ".join(context_parts))
+    active = values["active_entity"]
+    if active and active != "none":
+        lines.append(f"ACTIVE: {active}")
+    lines.append(f"NOW:{values['current_datetime']} {values['timezone']}")
+    return "\n".join(lines)
+
+
+def _render_prompt(
+    template: str,
+    *,
+    context: Any,
+    utterance: str,
+    schema: str = ALLOWED_DOMAIN_SCHEMA,
+) -> tuple[str, dict[str, str]]:
+    compact = bool(getattr(context, "compact", False))
+    values = _prompt_values(context, utterance=utterance, schema=schema)
     found = set(_PLACEHOLDER_RE.findall(template))
     unknown = found - set(values)
     if unknown:
@@ -94,7 +146,24 @@ def render_interpretation_prompt(
         raise OrchestratorError(
             f"the interpretation prompt is missing placeholders: {sorted(missing)}"
         )
-    return _PLACEHOLDER_RE.sub(lambda match: values[match.group(1)], template)
+    if compact:
+        return _render_compact_prompt(template, values), values
+    rendered = _PLACEHOLDER_RE.sub(lambda match: values[match.group(1)], template)
+    return rendered, values
+
+
+def render_interpretation_prompt(
+    template: str,
+    *,
+    context: Any,
+    utterance: str,
+    schema: str = ALLOWED_DOMAIN_SCHEMA,
+) -> str:
+    """Inject only the bounded dynamic context into the static template."""
+    prompt, _ = _render_prompt(
+        template, context=context, utterance=utterance, schema=schema
+    )
+    return prompt
 
 
 @dataclass
@@ -250,7 +319,7 @@ class LocalInterpreter:
                     getattr(self.config, "local_compact_context", False)
                 ),
             )
-            prompt = render_interpretation_prompt(
+            prompt, prompt_values = _render_prompt(
                 self.template, context=context, utterance=text
             )
         except OrchestratorError as exc:
@@ -265,25 +334,27 @@ class LocalInterpreter:
             )
             return self._finish(result, actor="openultron", error=str(exc))
         self.last_prompt = prompt
-        schema_text = ALLOWED_DOMAIN_SCHEMA
-        context_values = [
-            context.current_datetime,
-            context.timezone,
-            context.render_active(),
-            context.render_recent(),
-            context.render_pending(),
-            context.render_relevant(),
-            context.render_recent_messages(),
-            context.render_recent_completions(),
-        ]
-        dynamic_chars = sum(len(item) for item in context_values)
-        utterance_chars = len(str(text))
+        dynamic_chars = sum(
+            len(prompt_values[name])
+            for name in (
+                "current_datetime",
+                "timezone",
+                "active_entity",
+                "recent_entities",
+                "pending_clarification",
+                "relevant_entities",
+                "recent_messages",
+                "recent_completions",
+            )
+        )
+        utterance_chars = len(prompt_values["user_utterance"])
+        schema_chars = len(prompt_values["allowed_domain_schema"])
         template_chars = max(
-            0, len(prompt) - len(schema_text) - dynamic_chars - utterance_chars
+            0, len(prompt) - schema_chars - dynamic_chars - utterance_chars
         )
         prompt_chars = {
             "template": template_chars,
-            "domain_schema": len(schema_text),
+            "domain_schema": schema_chars,
             "conversation_context": dynamic_chars,
             "conversation_history": 0,
             "user_utterance": utterance_chars,

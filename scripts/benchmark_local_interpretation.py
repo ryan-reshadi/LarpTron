@@ -19,13 +19,20 @@ import sys
 import tempfile
 import time
 from pathlib import Path
+from typing import Mapping
+from urllib.parse import urlparse
+
+import httpx
 
 ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT / "src") not in sys.path:
     sys.path.insert(0, str(ROOT / "src"))
 
 from ultron.orchestrator import Orchestrator  # noqa: E402
-from ultron.orchestrator.config import OrchestratorConfig  # noqa: E402
+from ultron.orchestrator.config import (  # noqa: E402
+    DEFAULT_LOCAL_MODEL_ID,
+    OrchestratorConfig,
+)
 from ultron.orchestrator.local_interpretation import (  # noqa: E402
     render_interpretation_prompt,
 )
@@ -34,6 +41,19 @@ from ultron.orchestrator.local_schema import (  # noqa: E402
     ALLOWED_DOMAIN_SCHEMA,
     load_prompt_template,
 )
+
+BENCHMARK_MODEL_ID = DEFAULT_LOCAL_MODEL_ID
+BENCHMARK_DRAFTER_METHOD = "DFlash"
+BENCHMARK_CONTEXT_TOKENS = 8192
+BENCHMARK_TEMPLATE_MAX_TOKENS = 487
+BENCHMARK_MAX_TOTAL_SECONDS = 5.0
+BENCHMARK_MAX_TTFT_SECONDS = 2.0
+BENCHMARK_REASONING_EFFORT = "none"
+
+
+class BenchmarkPreflightError(RuntimeError):
+    """The local Magnitude setup does not match the benchmark configuration."""
+
 
 CASES = [
     {
@@ -270,6 +290,398 @@ def summarize_results(results: list[dict[str, object]]) -> dict[str, object]:
     }
 
 
+def check_targets(
+    template_tokens: int | None,
+    average_total_seconds: float | None,
+    average_ttft_seconds: float | None,
+) -> dict[str, object]:
+    """Evaluate the benchmark's published token and latency targets."""
+    template_ok = (
+        template_tokens is not None
+        and int(template_tokens) <= BENCHMARK_TEMPLATE_MAX_TOKENS
+    )
+    total_ok = (
+        average_total_seconds is not None
+        and float(average_total_seconds) < BENCHMARK_MAX_TOTAL_SECONDS
+    )
+    ttft_ok = (
+        average_ttft_seconds is not None
+        and float(average_ttft_seconds) < BENCHMARK_MAX_TTFT_SECONDS
+    )
+    return {
+        "ok": template_ok and total_ok and ttft_ok,
+        "template_tokens": {
+            "value": template_tokens,
+            "max": BENCHMARK_TEMPLATE_MAX_TOKENS,
+            "ok": template_ok,
+        },
+        "average_total_seconds": {
+            "value": average_total_seconds,
+            "max": BENCHMARK_MAX_TOTAL_SECONDS,
+            "ok": total_ok,
+        },
+        "average_time_to_first_token_seconds": {
+            "value": average_ttft_seconds,
+            "max": BENCHMARK_MAX_TTFT_SECONDS,
+            "ok": ttft_ok,
+        },
+    }
+
+
+def _magnitude_origin(base_url: str) -> str:
+    parsed = urlparse(base_url)
+    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+        raise BenchmarkPreflightError(
+            f"invalid ULTRON_MAGNITUDE_BASE_URL: {base_url!r}"
+        )
+    return f"{parsed.scheme}://{parsed.netloc}"
+
+
+def _as_mapping(value: object) -> Mapping[str, object]:
+    return value if isinstance(value, Mapping) else {}
+
+
+def _tag(value: object) -> object:
+    return _as_mapping(value).get("_tag")
+
+
+def _rpc_call(
+    client: httpx.Client,
+    origin: str,
+    acn_id: str,
+    tag: str,
+) -> object:
+    body = (
+        json.dumps(
+            {
+                "_tag": "Request",
+                "id": "1001",
+                "tag": tag,
+                "payload": {},
+                "headers": [],
+            }
+        )
+        + "\n"
+    )
+    response = client.post(
+        f"{origin}/rpc",
+        content=body,
+        headers={
+            "Content-Type": "application/ndjson",
+            "x-magnitude-acn-id": acn_id,
+        },
+    )
+    response.raise_for_status()
+    messages = [
+        json.loads(line)
+        for line in response.text.splitlines()
+        if line.strip()
+    ]
+    for message in messages:
+        if not isinstance(message, Mapping):
+            continue
+        if message.get("_tag") == "Defect":
+            defect = message.get("defect")
+            raise BenchmarkPreflightError(
+                f"Magnitude RPC {tag} failed: {json.dumps(defect, default=str)}"
+            )
+        if message.get("_tag") != "Exit":
+            continue
+        exit_value = message.get("exit")
+        if not isinstance(exit_value, Mapping):
+            break
+        if exit_value.get("_tag") == "Success":
+            return exit_value.get("value")
+        cause = exit_value.get("cause")
+        if isinstance(cause, Mapping) and cause.get("defect"):
+            detail = cause["defect"]
+        else:
+            detail = json.dumps(cause, default=str)
+        raise BenchmarkPreflightError(f"Magnitude RPC {tag} failed: {detail}")
+    raise BenchmarkPreflightError(
+        f"Magnitude RPC {tag} returned no successful Exit message"
+    )
+
+
+def fetch_magnitude_state(base_url: str, timeout: float = 30.0) -> dict[str, object]:
+    """Read health, served model metadata and the model catalog from Magnitude."""
+    origin = _magnitude_origin(base_url)
+    with httpx.Client(timeout=timeout) as client:
+        health_response = client.get(f"{origin}/health")
+        health_response.raise_for_status()
+        health = health_response.json()
+        if not isinstance(health, Mapping):
+            raise BenchmarkPreflightError("Magnitude /health returned invalid JSON")
+        acn_id = str(health.get("id") or "").strip()
+        if not acn_id:
+            raise BenchmarkPreflightError(
+                "Magnitude /health did not report an ACN id"
+            )
+        models_response = client.get(f"{base_url.rstrip('/')}/models")
+        models_response.raise_for_status()
+        models_payload = models_response.json()
+        models = (
+            models_payload.get("data")
+            if isinstance(models_payload, Mapping)
+            else None
+        )
+        if not isinstance(models, list):
+            raise BenchmarkPreflightError(
+                "Magnitude /models returned no model list"
+            )
+        catalog = _rpc_call(client, origin, acn_id, "GetModelCatalog")
+        return {
+            "acn_id": acn_id,
+            "models": models,
+            "catalog": catalog,
+        }
+
+
+def evaluate_preflight(
+    config: OrchestratorConfig,
+    magnitude_state: Mapping[str, object] | None,
+) -> dict[str, object]:
+    """Check the benchmark-required Magnitude model setup without changing it."""
+    issues: list[str] = []
+    observed: dict[str, object] = {}
+    expected_model = BENCHMARK_MODEL_ID
+
+    if str(config.local_provider).strip().lower() != "magnitude":
+        issues.append(
+            "local provider is not Magnitude; set ULTRON_LOCAL_PROVIDER=magnitude"
+        )
+    if not config.local_compact_context:
+        issues.append(
+            "compact context is disabled; set ULTRON_LOCAL_COMPACT_CONTEXT=1"
+        )
+    reasoning_effort = str(config.local_reasoning_effort).strip().lower()
+    if reasoning_effort != BENCHMARK_REASONING_EFFORT:
+        issues.append(
+            "reasoning effort is "
+            f"{config.local_reasoning_effort!r}; benchmark requires "
+            f"ULTRON_LOCAL_REASONING_EFFORT={BENCHMARK_REASONING_EFFORT} "
+            "(thinking must be off)"
+        )
+    if config.local_model != expected_model:
+        issues.append(
+            f"model is {config.local_model!r}; benchmark requires "
+            f"ULTRON_LOCAL_MODEL_ID={expected_model}"
+        )
+
+    if magnitude_state is None:
+        issues.append("Magnitude model configuration could not be read")
+    else:
+        observed["acn_id"] = magnitude_state.get("acn_id")
+        models = magnitude_state.get("models") or []
+        catalog = _as_mapping(magnitude_state.get("catalog"))
+
+        model_entry: Mapping[str, object] | None = None
+        if isinstance(models, list):
+            for entry in models:
+                if isinstance(entry, Mapping) and entry.get("id") == expected_model:
+                    model_entry = entry
+                    break
+        if model_entry is None:
+            issues.append(
+                f"model {expected_model!r} is not available from Magnitude; "
+                "install and load it"
+            )
+        else:
+            context_length = model_entry.get("context_length")
+            if context_length is None:
+                top_provider = _as_mapping(model_entry.get("top_provider"))
+                context_length = top_provider.get("context_length")
+            observed["model_context_length"] = context_length
+            if int(context_length or 0) != BENCHMARK_CONTEXT_TOKENS:
+                issues.append(
+                    f"Magnitude model context is {context_length}; benchmark "
+                    f"requires {BENCHMARK_CONTEXT_TOKENS} tokens (set Magnitude "
+                    "context to 8192)"
+                )
+
+        product: Mapping[str, object] | None = None
+        catalog_models = catalog.get("models") or []
+        if isinstance(catalog_models, list):
+            for entry in catalog_models:
+                candidate = _as_mapping(_as_mapping(entry).get("product"))
+                if candidate.get("modelId") == expected_model:
+                    product = candidate
+                    break
+        if product is None:
+            issues.append(
+                f"model {expected_model!r} is not in the Magnitude catalog"
+            )
+        else:
+            drafter_choice = _as_mapping(product.get("drafterChoice"))
+            drafter = _as_mapping(product.get("drafter"))
+            method = _tag(_as_mapping(drafter.get("verdict")).get("method"))
+            availability = _tag(drafter.get("availability"))
+            serving = _as_mapping(product.get("servingState"))
+            serving_method = _tag(serving.get("speculativeMethod"))
+            served = _as_mapping(
+                _as_mapping(serving.get("assessment")).get("served")
+            )
+            served_context = served.get("contextLength")
+            context_choice = _as_mapping(product.get("contextChoice"))
+            acquisition = _as_mapping(product.get("acquisitionState"))
+            drafter_tag = _tag(drafter_choice)
+            observed.update(
+                {
+                    "drafter_choice": drafter_choice,
+                    "drafter_pending": product.get("drafterPending"),
+                    "drafter_withheld": product.get("drafterWithheld"),
+                    "drafter_method": method,
+                    "drafter_availability": availability,
+                    "serving_speculative_method": serving_method,
+                    "context_choice": context_choice,
+                    "served_context_length": served_context,
+                    "residency": _tag(acquisition.get("residencyState")),
+                }
+            )
+            drafter_off = drafter_tag in {None, "None"}
+            if drafter_off:
+                issues.append(
+                    "DFlash drafter is off; enable Magnitude's DFlash drafter (Auto)"
+                )
+            if product.get("drafterWithheld"):
+                issues.append(
+                    "DFlash drafter is withheld by Magnitude; enable a supported "
+                    "DFlash drafter"
+                )
+            if product.get("drafterPending"):
+                issues.append(
+                    "DFlash drafter is still pending/downloading; "
+                    "wait for it to finish"
+                )
+            if not drafter_off:
+                if (
+                    method != BENCHMARK_DRAFTER_METHOD
+                    or serving_method != BENCHMARK_DRAFTER_METHOD
+                ):
+                    issues.append(
+                        f"Magnitude drafter is {method or 'missing'}; benchmark "
+                        "requires DFlash (Auto) and served speculative method DFlash"
+                    )
+                if availability != "Present":
+                    issues.append(
+                        "DFlash drafter is not present on this computer "
+                        f"(availability={availability}); download it"
+                    )
+            if (
+                _tag(context_choice) != "Fixed"
+                or int(context_choice.get("tokens") or 0)
+                != BENCHMARK_CONTEXT_TOKENS
+            ):
+                issues.append(
+                    f"Magnitude context choice is {context_choice}; benchmark "
+                    "requires Fixed 8192 tokens"
+                )
+            if (
+                served_context is not None
+                and int(served_context) != BENCHMARK_CONTEXT_TOKENS
+            ):
+                issues.append(
+                    f"Magnitude served context is {served_context}; benchmark "
+                    f"requires {BENCHMARK_CONTEXT_TOKENS} tokens"
+                )
+            if _tag(acquisition) != "Installed":
+                issues.append(
+                    "model is not installed in Magnitude "
+                    f"(acquisitionState={_tag(acquisition)})"
+                )
+            elif _tag(acquisition.get("residencyState")) != "Ready":
+                issues.append(
+                    "model is not loaded in Magnitude "
+                    "(residencyState="
+                    f"{_tag(acquisition.get('residencyState'))}); "
+                    "load it and wait for Ready"
+                )
+
+    return {
+        "ok": not issues,
+        "issues": issues,
+        "requirements": {
+            "provider": "magnitude",
+            "model": expected_model,
+            "drafter": "DFlash (Auto)",
+            "context_tokens": BENCHMARK_CONTEXT_TOKENS,
+            "compact_context": True,
+            "reasoning_effort": BENCHMARK_REASONING_EFFORT,
+        },
+        "observed": observed,
+    }
+
+
+def run_preflight(config: OrchestratorConfig) -> dict[str, object]:
+    """Fetch Magnitude state and return the preflight report."""
+    state: Mapping[str, object] | None = None
+    fetch_error = ""
+    try:
+        state = fetch_magnitude_state(config.magnitude_base_url)
+    except Exception as exc:  # noqa: BLE001 - report preflight failure explicitly
+        fetch_error = f"{type(exc).__name__}: {exc}"
+    report = evaluate_preflight(config, state)
+    if fetch_error:
+        issues = list(report.get("issues") or [])
+        issues.append(
+            f"Magnitude preflight request failed: {fetch_error}; "
+            "cannot verify model, DFlash drafter or context 8192"
+        )
+        report["issues"] = issues
+        report["ok"] = False
+    return report
+
+
+def warm_prompt_cache(
+    provider: object,
+    *,
+    timeout: float,
+    temperature: float,
+    reasoning_effort: str,
+) -> dict[str, object]:
+    """Warm Magnitude's prompt cache and report any warm-up failure."""
+    result: dict[str, object] = {
+        "ok": False,
+        "attempts": 0,
+        "cache_hit": False,
+        "error": "",
+    }
+    complete = getattr(provider, "complete", None)
+    if complete is None:
+        result["error"] = "local provider is not configured"
+        return result
+    warm_prompt = warm_prompt_text()
+    for attempt in (1, 2):
+        result["attempts"] = attempt
+        try:
+            completion = complete(
+                [{"role": "user", "content": warm_prompt}],
+                temperature=temperature,
+                max_tokens=4,
+                timeout=max(timeout, 60.0),
+                reasoning_effort=reasoning_effort,
+            )
+        except Exception as exc:  # noqa: BLE001 - report the failed warm-up
+            result["error"] = f"{type(exc).__name__}: {exc}"
+            return result
+        usage = getattr(completion, "usage", None) or {}
+        details = (
+            usage.get("prompt_tokens_details")
+            if isinstance(usage, Mapping)
+            else None
+        )
+        cached = details.get("cached_tokens") if isinstance(details, Mapping) else 0
+        if attempt == 2 and int(cached or 0) > 0:
+            result["cache_hit"] = True
+            result["cached_tokens"] = int(cached or 0)
+    if not result["cache_hit"]:
+        result["error"] = "warm-up did not produce a prompt-cache hit (cached_tokens=0)"
+        return result
+    time.sleep(0.5)
+    result["ok"] = True
+    return result
+
+
 class _BaselineContext:
     """Empty context used only to measure the static template and schema floor."""
 
@@ -295,6 +707,30 @@ class _BaselineContext:
         return ""
 
 
+class _WarmContext(_BaselineContext):
+    """Default compact context values that share the full static prefix."""
+
+    compact = True
+
+    def render_active(self) -> str:
+        return "none"
+
+    def render_recent(self) -> str:
+        return "none"
+
+    def render_pending(self) -> str:
+        return "none"
+
+    def render_relevant(self) -> str:
+        return "none"
+
+    def render_recent_messages(self) -> str:
+        return "(none)"
+
+    def render_recent_completions(self) -> str:
+        return "(none)"
+
+
 def floor_prompt() -> str:
     """Render the static template plus schema with an empty baseline context."""
     template = load_prompt_template()
@@ -302,6 +738,24 @@ def floor_prompt() -> str:
         template,
         context=_BaselineContext(),
         utterance="",
+        schema=ALLOWED_DOMAIN_SCHEMA,
+    )
+
+
+WARM_UTTERANCE = "Warm the local prompt cache."
+
+
+def warm_prompt_text() -> str:
+    """Render a compact prompt with a non-empty dummy utterance.
+
+    Magnitude only shares the full static prefix with a non-empty utterance;
+    an empty utterance primes only part of the cache for the real cases.
+    """
+    template = load_prompt_template()
+    return render_interpretation_prompt(
+        template,
+        context=_WarmContext(),
+        utterance=WARM_UTTERANCE,
         schema=ALLOWED_DOMAIN_SCHEMA,
     )
 
@@ -388,21 +842,19 @@ def main() -> int:
     config.local_timeout = max(config.local_timeout, 120.0)
     config.local_model_check_ttl = 0.0
     config.validate()
-    provider = MagnitudeProvider(
-        base_url=config.magnitude_base_url,
-        model=config.local_model,
-        temperature=config.local_temperature,
-        max_tokens=config.local_max_tokens,
-        timeout=config.local_timeout,
-        reasoning_effort=config.local_reasoning_effort,
-        model_check_ttl=0.0,
-    )
-    health = provider.health(timeout=3.0)
-    if not health.get("available") or not health.get("model_available"):
-        print(json.dumps({"ok": False, "health": health}, indent=2))
-        provider.close()
+    preflight = run_preflight(config)
+    if not preflight["ok"]:
+        issues = preflight.get("issues") or []
+        error = "benchmark preflight failed: " + "; ".join(
+            str(issue) for issue in issues
+        )
+        print(
+            json.dumps(
+                {"ok": False, "error": error, "preflight": preflight},
+                indent=2,
+            )
+        )
         return 2
-    provider.close()
     calibration_provider = MagnitudeProvider(
         base_url=config.magnitude_base_url,
         model=config.local_model,
@@ -428,27 +880,36 @@ def main() -> int:
             "ULTRON_LOCAL_TIMEOUT": str(config.local_timeout),
             "ULTRON_LOCAL_MODEL_CHECK_TTL": "0",
             "ULTRON_LOCAL_REASONING_EFFORT": config.local_reasoning_effort,
-            "ULTRON_LOCAL_COMPACT_CONTEXT": "1",
+            "ULTRON_LOCAL_COMPACT_CONTEXT": (
+                "1" if config.local_compact_context else "0"
+            ),
+            "ULTRON_LOCAL_TEMPERATURE": str(config.local_temperature),
+            "ULTRON_LOCAL_MAX_TOKENS": str(config.local_max_tokens),
             "ULTRON_ORCHESTRATOR_RUNTIME": "none",
         }
         bench_config = OrchestratorConfig.from_env(env)
         orchestrator = Orchestrator(bench_config)
         try:
-            warm_provider = getattr(orchestrator, "local_provider", None)
-            if warm_provider is not None:
-                warm_prompt = floor_prompt()
-                for _ in range(2):
-                    try:
-                        warm_provider.complete(
-                            [{"role": "user", "content": warm_prompt}],
-                            temperature=bench_config.local_temperature,
-                            max_tokens=4,
-                            timeout=max(bench_config.local_timeout, 60.0),
-                            reasoning_effort=bench_config.local_reasoning_effort,
-                        )
-                    except Exception:  # noqa: BLE001 - warm-up is best effort
-                        break
-                time.sleep(0.5)
+            warmup = warm_prompt_cache(
+                getattr(orchestrator, "local_provider", None),
+                timeout=bench_config.local_timeout,
+                temperature=bench_config.local_temperature,
+                reasoning_effort=bench_config.local_reasoning_effort,
+            )
+            if not warmup["ok"]:
+                error = f"prompt-cache warm-up failed: {warmup['error']}"
+                print(
+                    json.dumps(
+                        {
+                            "ok": False,
+                            "error": error,
+                            "preflight": preflight,
+                            "warmup": warmup,
+                        },
+                        indent=2,
+                    )
+                )
+                return 1
             conversation_id = orchestrator.start_conversation(
                 "benchmark", project_path=str(project)
             )["conversation_id"]
@@ -540,9 +1001,26 @@ def main() -> int:
                 - float(floor["domain_schema_tokens"]),
                 1,
             )
+            avg_total_seconds = (
+                round(sum(totals) / len(totals), 3) if totals else None
+            )
+            avg_ttft_seconds = (
+                round(sum(ttfts) / len(ttfts), 3) if ttfts else None
+            )
             summary = summarize_results(results)
+            targets = check_targets(
+                int(floor["template_tokens"]),
+                avg_total_seconds,
+                avg_ttft_seconds,
+            )
+            report_ok = (
+                bool(summary["ok"])
+                and bool(targets["ok"])
+                and bool(preflight["ok"])
+                and bool(warmup["ok"])
+            )
             report = {
-                "ok": summary["ok"],
+                "ok": report_ok,
                 "model": bench_config.local_model,
                 "base_url": bench_config.magnitude_base_url,
                 "fixture": {
@@ -572,12 +1050,11 @@ def main() -> int:
                     "total": avg_prompt_tokens,
                 },
                 "prompt_floor_calibration": floor,
-                "average_total_seconds": round(
-                    sum(totals) / max(1, len(totals)), 3
-                ),
-                "average_time_to_first_token_seconds": round(
-                    sum(ttfts) / max(1, len(ttfts)), 3
-                ),
+                "average_total_seconds": avg_total_seconds,
+                "average_time_to_first_token_seconds": avg_ttft_seconds,
+                "targets": targets,
+                "preflight": preflight,
+                "warmup": warmup,
                 "results": results,
             }
             print(json.dumps(report, indent=2))

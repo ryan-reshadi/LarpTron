@@ -20,9 +20,12 @@ from tests.orchestrator.local_helpers import (
 )
 from ultron.orchestrator.local_context import (
     STATE_KEY,
+    LocalConversationState,
+    LocalInterpretationContext,
     build_local_context,
     load_state,
 )
+from ultron.orchestrator.local_interpretation import render_interpretation_prompt
 from ultron.orchestrator.local_provider import (
     LocalGenerationFailure,
     LocalModelTimeout,
@@ -30,6 +33,7 @@ from ultron.orchestrator.local_provider import (
 )
 from ultron.orchestrator.local_schema import (
     InvalidModelOutput,
+    load_prompt_template,
     parse_interpretation,
 )
 from ultron.orchestrator.store import OrchestratorStore
@@ -993,6 +997,141 @@ class TestProviderOutcomes:
         assert first.render_relevant() == "none"
         assert "Task 0" not in active_rendered
         assert "Task 0" not in first.render_recent()
+
+
+class TestCompactPromptRendering:
+    def _context(self, **overrides) -> LocalInterpretationContext:
+        values = {
+            "conversation_id": "conversation-1",
+            "current_datetime": "2026-12-15 12:00",
+            "timezone": "Eastern Standard Time",
+            "active_entity": None,
+            "recent_entities": [],
+            "pending_clarification": None,
+            "relevant_entities": [],
+            "user_utterance": "Make it high priority",
+            "state": LocalConversationState(),
+            "compact": True,
+        }
+        values.update(overrides)
+        return LocalInterpretationContext(**values)
+
+    def test_compact_prompt_omits_empty_lines_and_shortens_clock(self) -> None:
+        active = {
+            "work_item_id": "work-1",
+            "title": "Finish the dashboard",
+            "priority": 50,
+            "version": 1,
+        }
+        active_line = (
+            "ACTIVE: " + json.dumps(active, separators=(",", ":"))
+        )
+        prompt = render_interpretation_prompt(
+            load_prompt_template(),
+            context=self._context(active_entity=active),
+            utterance="Make it high priority",
+        )
+        assert "Output one JSON object with exactly these keys" in prompt
+        assert "<USER_UTTERANCE>\nMake it high priority\n</USER_UTTERANCE>" in prompt
+        assert prompt.endswith(f"{active_line}\nNOW:2026-12-15 12:00 EST")
+        assert "PENDING_CLARIFICATION:" not in prompt
+        assert "CURRENT_DATETIME:" not in prompt
+        assert "TIMEZONE:" not in prompt
+        assert "ACTIVE: none" not in prompt
+        assert "(none)" not in prompt
+        assert "\n\n" not in prompt
+
+    def test_compact_prompt_keeps_pending_clarification_and_candidates(
+        self,
+    ) -> None:
+        prompt = render_interpretation_prompt(
+            load_prompt_template(),
+            context=self._context(
+                pending_clarification={
+                    "question": "Which task?",
+                    "original_utterance": "Change it",
+                    "candidate_entities": [
+                        {"type": "work_item", "id": "work-1"}
+                    ],
+                },
+                relevant_entities=[
+                    {
+                        "work_item_id": "work-1",
+                        "title": "One",
+                        "priority": 50,
+                        "version": 1,
+                    }
+                ],
+            ),
+            utterance="Change it",
+        )
+        assert 'PENDING_CLARIFICATION:\n{"question":"Which task?"' in prompt
+        assert (
+            '"candidate_entities":[{"type":"work_item","id":"work-1",'
+            '"title":"One"}]'
+        ) in prompt
+        assert '"work_item_id":"work-1"' in prompt
+        assert "\nACTIVE:" not in prompt
+        assert prompt.endswith("\nNOW:2026-12-15 12:00 EST")
+        assert "\n\n" not in prompt
+
+    def test_full_prompt_keeps_iso_clock_and_empty_sections(self) -> None:
+        prompt = render_interpretation_prompt(
+            load_prompt_template(),
+            context=self._context(
+                compact=False,
+                current_datetime="2026-12-15T12:00:00+00:00",
+                timezone="UTC",
+            ),
+            utterance="Hello",
+        )
+        assert "PENDING_CLARIFICATION:\nnone\n" in prompt
+        assert "ACTIVE: none" in prompt
+        assert (
+            "CURRENT_DATETIME: 2026-12-15T12:00:00+00:00 TIMEZONE: UTC"
+            in prompt
+        )
+        assert prompt.endswith("TIMEZONE: UTC\n")
+
+    def test_compact_prompt_does_not_expand_user_placeholders(self) -> None:
+        utterance = "Keep {{timezone}} and {{allowed_domain_schema}}"
+        prompt = render_interpretation_prompt(
+            load_prompt_template(),
+            context=self._context(),
+            utterance=utterance,
+        )
+        assert (
+            f"<USER_UTTERANCE>\n{utterance}\n</USER_UTTERANCE>" in prompt
+        )
+
+
+def test_compact_prompt_char_breakdown_matches_rendered_prompt(
+    local, conversation: str
+) -> None:
+    harness, fake = local
+    harness.orchestrator.config.local_compact_context = True
+    fake.replies = [interp("answer", answer="Hello.")]
+    harness.say(conversation, "Hello")
+    prompt = fake.prompts[0]
+    assert "CURRENT_DATETIME:" not in prompt
+    data = [
+        event["data"]
+        for event in harness.orchestrator.audit(limit=100)
+        if event["event_type"] == "local_interpretation_outcome"
+    ][-1]
+    chars = data["prompt_chars"]
+    assert chars["template"] > 0
+    assert chars["domain_schema"] > 0
+    assert chars["user_utterance"] == len("Hello")
+    assert chars["total"] == len(prompt)
+    assert (
+        chars["template"]
+        + chars["domain_schema"]
+        + chars["conversation_context"]
+        + chars["conversation_history"]
+        + chars["user_utterance"]
+        == chars["total"]
+    )
 
 
 def test_compact_context_keeps_create_and_ambiguous_utterances_safe(

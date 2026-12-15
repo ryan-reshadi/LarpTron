@@ -60,7 +60,12 @@ milestones are committed and unchanged.
 - Local text interpretation (2026-12-15): **implemented and live-tested against
   Magnitude on loopback** with Nemotron 3.5 Bolt E4B Q4_K_M. The prompt template
   is stored at `src/ultron/orchestrator/prompts/LOCAL_INTERPRETATION_PROMPT.md`;
-  see `docs/architecture/local-interpretation.md`.
+  the six-case live benchmark passes all targets (450-token template,
+  833.7-835.0 average prompt tokens, 4.409-4.482 s average total latency,
+  1.732-1.778 s average TTFT across five consecutive runs, plus a
+  post-cold-start run at 834.7 prompt tokens, 4.995 s total and 1.869 s TTFT
+  with 6/6 schema, 6/6 semantic and 0 duplicate/invented operations). See
+  `docs/architecture/local-interpretation.md`.
 - Unified Work Item / Agent Run rewrite (2026-12-15): **implemented**. One
   canonical `work_items` table holds both to-dos and runnable work; only
   runnable items create an `agent_runs` record (legacy `missions` table and
@@ -265,13 +270,18 @@ integration if it was submitted, a revision if the change needs one.
 - The speech surface accepts transcripts; microphone capture is not part of this
   milestone. No TTS engine is bundled.
 - Local interpretation passes the six-case live benchmark with the compact
-  setup: 6/6 schema, 6/6 semantic, 0 duplicate/invented, 486-token template,
-  839-token template plus schema floor, 913.7 average prompt tokens, 4.440 s
-  average total latency and 1.860 s average TTFT. This requires Magnitude's
-  DFlash drafter with context 8192, `ULTRON_LOCAL_COMPACT_CONTEXT=1` and a warm
-  prompt cache (the benchmark warms the provider before case 1). The first
-  request after a cold model load is slower; without the drafter generation is
-  about 10 tokens/s and the 5 s / 2 s targets are not met.
+  setup: 6/6 schema, 6/6 semantic, 0 duplicate/invented, 450-token template,
+  803-token template plus schema floor, 833.7-835.0 average prompt tokens,
+  4.409-4.482 s average total latency, and 1.732-1.778 s average TTFT across
+  five consecutive runs. This requires Magnitude's DFlash drafter with
+  context 8192, a loaded model (`residencyState: Ready`),
+  `ULTRON_LOCAL_COMPACT_CONTEXT=1`, `ULTRON_LOCAL_REASONING_EFFORT=none` and a
+  warm prompt cache. The benchmark preflights the provider, model, loaded
+  residency, context 8192, DFlash drafter and compact flag before inference,
+  fails if prompt-cache warm-up errors or misses, and includes the
+  template/latency targets in `ok`. The first request after a cold model load is
+  slower; without the drafter generation is about 10 tokens/s and the 5 s / 2 s
+  targets are not met.
 - The web UI (served at `/` and `/ultron` by `orchestrator_app`) is local only
   and has no login. Do not bind the server to a public interface; see
   `docs/architecture/remote-access.md`. The old embedded `/ui` route returns 404.
@@ -281,12 +291,22 @@ integration if it was submitted, a revision if the change needs one.
 
 Local interpretation is enabled by default when configuration comes from the
 environment (`ULTRON_LOCAL_PROVIDER=magnitude`). Start Magnitude with the
-Nemotron 3.5 Bolt model on `127.0.0.1:10100`, then check:
+Nemotron 3.5 Bolt model on `127.0.0.1:10100`, set the model context to Fixed
+8192 and DFlash drafter Auto, then check:
 
 ```bash
 curl http://127.0.0.1:10100/inference/v1/models
+ULTRON_LOCAL_PROVIDER=magnitude \
+ULTRON_MAGNITUDE_BASE_URL=http://127.0.0.1:10100/inference/v1 \
+ULTRON_LOCAL_MODEL_ID=hf:nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-4GB/Nemotron-3.5-Bolt-E4B-Q4_K_M.gguf \
+ULTRON_LOCAL_REASONING_EFFORT=none \
+ULTRON_LOCAL_COMPACT_CONTEXT=1 \
 .venv/Scripts/python.exe scripts/benchmark_local_interpretation.py
 ```
+
+The benchmark fails non-zero with an explicit `error` if the model, DFlash
+drafter, context 8192 or compact flag is missing or wrong, if warm-up fails, or
+if the template/latency targets are missed.
 
 For remote supervisor missions, start everything with `Start Ultron.cmd` (or
 `.venv\Scripts\python.exe -m ultron.launcher --open`). Settings live in

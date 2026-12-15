@@ -346,6 +346,12 @@ def _has_reference_word(utterance_lower: str) -> bool:
     return any(word in padded for word in _REFERENCE_WORDS)
 
 
+def _render_current_datetime(current: datetime, compact: bool) -> str:
+    if compact:
+        return current.strftime("%Y-%m-%d %H:%M")
+    return current.isoformat(timespec="seconds")
+
+
 def _runtime_clock(
     now: datetime | None, timezone_name: str
 ) -> tuple[datetime, str]:
@@ -380,6 +386,7 @@ class LocalInterpretationContext:
     state: LocalConversationState
     recent_messages: list[dict[str, Any]] = field(default_factory=list)
     recent_completions: list[dict[str, Any]] = field(default_factory=list)
+    compact: bool = False
 
     @property
     def relevant_refs(self) -> list[dict[str, str]]:
@@ -400,7 +407,7 @@ class LocalInterpretationContext:
 
     def render_recent(self) -> str:
         if not self.recent_entities:
-            return "none"
+            return "" if self.compact else "none"
         return "\n".join(_compact_json(item) for item in self.recent_entities)
 
     def render_pending(self) -> str:
@@ -425,7 +432,7 @@ class LocalInterpretationContext:
 
     def render_relevant(self) -> str:
         if not self.relevant_entities:
-            return "none"
+            return "" if self.compact else "none"
         excluded = {
             str(item.get("work_item_id") or "")
             for item in (
@@ -442,12 +449,12 @@ class LocalInterpretationContext:
             seen.add(key)
             unique.append(item)
         if not unique:
-            return "none"
+            return "" if self.compact else "none"
         return "\n".join(_compact_json(item) for item in unique)
 
     def render_recent_messages(self) -> str:
         if not self.recent_messages:
-            return "(none)"
+            return "" if self.compact else "(none)"
         lines: list[str] = []
         total = 0
         for message in self.recent_messages[-DEFAULT_MAX_RECENT_MESSAGES:]:
@@ -464,7 +471,7 @@ class LocalInterpretationContext:
 
     def render_recent_completions(self) -> str:
         if not self.recent_completions:
-            return "(none)"
+            return "" if self.compact else "(none)"
         lines = [
             _compact_json(item) for item in self.recent_completions
         ]
@@ -616,7 +623,7 @@ def build_local_context(
                 )
             return LocalInterpretationContext(
                 conversation_id=conversation_id,
-                current_datetime=current.isoformat(timespec="seconds"),
+                current_datetime=_render_current_datetime(current, True),
                 timezone=tz_name,
                 active_entity=active_payload,
                 recent_entities=[],
@@ -626,6 +633,7 @@ def build_local_context(
                 state=state,
                 recent_messages=[],
                 recent_completions=[],
+                compact=True,
             )
 
     ordered_refs: list[dict[str, str]] = []
@@ -702,7 +710,7 @@ def build_local_context(
 
     context = LocalInterpretationContext(
         conversation_id=conversation_id,
-        current_datetime=current.isoformat(timespec="seconds"),
+        current_datetime=_render_current_datetime(current, bool(compact)),
         timezone=tz_name,
         active_entity=active_payload,
         recent_entities=recent_payloads,
@@ -718,6 +726,7 @@ def build_local_context(
             store, conversation_id, utterance
         ),
         recent_completions=_recent_completions_payload(store, conversation_id),
+        compact=bool(compact),
     )
     return context
 

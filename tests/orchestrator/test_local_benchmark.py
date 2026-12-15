@@ -237,3 +237,208 @@ def test_inconsistent_token_split_fails_report_ok():
     summary = benchmark.summarize_results(results)
     assert summary["token_split_valid"] is False
     assert summary["ok"] is False
+
+
+def test_targets_require_template_and_latency_limits():
+    passing = benchmark.check_targets(486, 4.999, 1.999)
+    assert passing["ok"] is True
+    assert benchmark.check_targets(487, 4.999, 1.999)["ok"] is True
+    assert benchmark.check_targets(488, 4.999, 1.999)["ok"] is False
+    assert benchmark.check_targets(486, 5.0, 1.999)["ok"] is False
+    assert benchmark.check_targets(486, 4.999, 2.0)["ok"] is False
+    assert benchmark.check_targets(486, None, 1.999)["ok"] is False
+    assert benchmark.check_targets(486, 4.999, None)["ok"] is False
+
+
+def _preflight_config(**overrides):
+    values = {
+        "local_provider": "magnitude",
+        "local_compact_context": True,
+        "local_reasoning_effort": "none",
+        "local_model": benchmark.BENCHMARK_MODEL_ID,
+        "magnitude_base_url": "http://127.0.0.1:10100/inference/v1",
+    }
+    values.update(overrides)
+    return SimpleNamespace(**values)
+
+
+def _preflight_state():
+    model = benchmark.BENCHMARK_MODEL_ID
+    product = {
+        "modelId": model,
+        "drafterChoice": {"_tag": "Auto"},
+        "drafterPending": False,
+        "drafterWithheld": False,
+        "drafter": {
+            "availability": {"_tag": "Present"},
+            "verdict": {
+                "_tag": "Bound",
+                "method": {"_tag": "DFlash"},
+            },
+        },
+        "contextChoice": {"_tag": "Fixed", "tokens": 8192},
+        "acquisitionState": {
+            "_tag": "Installed",
+            "residencyState": {"_tag": "Ready"},
+        },
+        "servingState": {
+            "speculativeMethod": {"_tag": "DFlash"},
+            "assessment": {"served": {"contextLength": 8192}},
+        },
+    }
+    return {
+        "acn_id": "acn-test",
+        "models": [{"id": model, "context_length": 8192}],
+        "catalog": {"models": [{"product": product}]},
+    }
+
+
+def test_preflight_accepts_documented_magnitude_setup():
+    report = benchmark.evaluate_preflight(_preflight_config(), _preflight_state())
+    assert report["ok"] is True
+    assert report["issues"] == []
+    assert report["observed"]["acn_id"] == "acn-test"
+    assert report["observed"]["drafter_method"] == "DFlash"
+    assert report["observed"]["context_choice"]["tokens"] == 8192
+
+
+def test_preflight_rejects_compact_context_disabled():
+    report = benchmark.evaluate_preflight(
+        _preflight_config(local_compact_context=False), _preflight_state()
+    )
+    assert report["ok"] is False
+    assert any(
+        "ULTRON_LOCAL_COMPACT_CONTEXT=1" in issue
+        for issue in report["issues"]
+    )
+
+
+def test_preflight_rejects_thinking_enabled():
+    report = benchmark.evaluate_preflight(
+        _preflight_config(local_reasoning_effort="high"), _preflight_state()
+    )
+    assert report["ok"] is False
+    assert any(
+        "ULTRON_LOCAL_REASONING_EFFORT=none" in issue
+        for issue in report["issues"]
+    )
+
+
+def test_preflight_rejects_wrong_model_id():
+    report = benchmark.evaluate_preflight(
+        _preflight_config(local_model="hf:other/model.gguf"), _preflight_state()
+    )
+    assert report["ok"] is False
+    assert any(
+        "ULTRON_LOCAL_MODEL_ID=" in issue for issue in report["issues"]
+    )
+
+
+def test_preflight_rejects_wrong_context_size():
+    state = _preflight_state()
+    state["models"][0]["context_length"] = 65536
+    product = state["catalog"]["models"][0]["product"]
+    product["contextChoice"] = {"_tag": "Fixed", "tokens": 65536}
+    product["servingState"]["assessment"]["served"]["contextLength"] = 65536
+    report = benchmark.evaluate_preflight(_preflight_config(), state)
+    assert report["ok"] is False
+    assert any("requires 8192 tokens" in issue for issue in report["issues"])
+
+
+def test_preflight_rejects_drafter_off():
+    state = _preflight_state()
+    product = state["catalog"]["models"][0]["product"]
+    product["drafterChoice"] = {"_tag": "None"}
+    product["drafter"] = {}
+    product["servingState"]["speculativeMethod"] = {"_tag": "None"}
+    report = benchmark.evaluate_preflight(_preflight_config(), state)
+    assert report["ok"] is False
+    assert any("DFlash drafter is off" in issue for issue in report["issues"])
+
+
+def test_preflight_rejects_stopped_model():
+    state = _preflight_state()
+    product = state["catalog"]["models"][0]["product"]
+    product["acquisitionState"]["residencyState"] = {"_tag": "Stopped"}
+    report = benchmark.evaluate_preflight(_preflight_config(), state)
+    assert report["ok"] is False
+    assert any(
+        "model is not loaded in Magnitude" in issue
+        for issue in report["issues"]
+    )
+
+
+def test_preflight_reports_unreadable_magnitude_state():
+    report = benchmark.evaluate_preflight(_preflight_config(), None)
+    assert report["ok"] is False
+    assert any("could not be read" in issue for issue in report["issues"])
+
+
+def test_warmup_prompt_is_compact_with_nonempty_utterance():
+    prompt = benchmark.warm_prompt_text()
+    assert benchmark._WarmContext.compact is True
+    assert (
+        "<USER_UTTERANCE>\n"
+        f"{benchmark.WARM_UTTERANCE}\n"
+        "</USER_UTTERANCE>"
+    ) in prompt
+    assert "PENDING_CLARIFICATION:" not in prompt
+
+
+def test_warmup_failure_is_reported_not_swallowed():
+    class BrokenProvider:
+        def complete(self, *args, **kwargs):
+            raise RuntimeError("provider down")
+
+    result = benchmark.warm_prompt_cache(
+        BrokenProvider(),
+        timeout=1.0,
+        temperature=0.0,
+        reasoning_effort="none",
+    )
+    assert result["ok"] is False
+    assert result["attempts"] == 1
+    assert "provider down" in result["error"]
+
+
+def test_warmup_requires_cache_hit():
+    class UncachedProvider:
+        def complete(self, *args, **kwargs):
+            return SimpleNamespace(
+                usage={"prompt_tokens_details": {"cached_tokens": 0}}
+            )
+
+    result = benchmark.warm_prompt_cache(
+        UncachedProvider(),
+        timeout=1.0,
+        temperature=0.0,
+        reasoning_effort="none",
+    )
+    assert result["ok"] is False
+    assert result["attempts"] == 2
+    assert result["cache_hit"] is False
+    assert "prompt-cache hit" in result["error"]
+
+
+def test_warmup_succeeds_after_cache_hit():
+    class CachedProvider:
+        def __init__(self):
+            self.calls = 0
+
+        def complete(self, *args, **kwargs):
+            self.calls += 1
+            cached = 801 if self.calls == 2 else 0
+            return SimpleNamespace(
+                usage={"prompt_tokens_details": {"cached_tokens": cached}}
+            )
+
+    result = benchmark.warm_prompt_cache(
+        CachedProvider(),
+        timeout=1.0,
+        temperature=0.0,
+        reasoning_effort="none",
+    )
+    assert result["ok"] is True
+    assert result["attempts"] == 2
+    assert result["cache_hit"] is True
+    assert result["cached_tokens"] == 801

@@ -188,7 +188,7 @@ See `configs/ultron/examples/local-interpretation.env.example`.
 | `ULTRON_LOCAL_PROMPT_PATH` | empty | Optional alternate template path; empty uses the packaged template |
 | `ULTRON_LOCAL_MAX_RECENT_ENTITIES` | `5` | Bounded recent entity count |
 | `ULTRON_LOCAL_MAX_RELEVANT_ENTITIES` | `10` | Bounded relevant entity count |
-| `ULTRON_LOCAL_COMPACT_CONTEXT` | `false` | Send only the resolved active Work Item; used by the latency benchmark |
+| `ULTRON_LOCAL_COMPACT_CONTEXT` | `false`; `true` when started by `Start Ultron.cmd` | Send only the resolved active Work Item; the latency benchmark requires `1` (preflight fails if disabled) |
 
 `GET /api/missions/local-model` reports the configured provider, model, base
 URL, prompt path, limits and last interpretation outcome; `?probe=1` also
@@ -200,6 +200,12 @@ and must contain the placeholders `current_datetime`, `timezone`,
 `relevant_entities`, `allowed_domain_schema` and `user_utterance`. It is loaded
 on interpreter construction and rendered with one-pass substitution so a
 placeholder-looking string inside the user's utterance is preserved verbatim.
+In compact mode, the renderer keeps the template through `</USER_UTTERANCE>`
+and appends only the present context lines: pending clarification (with its
+candidates), non-empty entity/message/completion context, `ACTIVE` when a Work
+Item is resolved, and `NOW:<YYYY-MM-DD HH:MM> <TZ>`. Timezone names are
+shortened to initials. The template must contain `</USER_UTTERANCE>` for
+compact mode; full mode uses all template placeholders as before.
 
 ## Verification
 
@@ -216,15 +222,45 @@ placeholder-looking string inside the user's utterance is preserved verbatim.
   smoke test (`ULTRON_RUN_LIVE_TESTS=1`).
 * `scripts/benchmark_local_interpretation.py` runs six sequential utterances
   against the real local model and reports schema compliance, semantic
-  correctness, duplicate or invented operations, tokens and latency.
+  correctness, duplicate or invented operations, tokens and latency. It first
+  runs a read-only preflight: `GET /health` for the Magnitude ACN id,
+  `GET /inference/v1/models` for the model `context_length` and the RPC
+  `GetModelCatalog` for the Nemotron entry's `drafterChoice`, DFlash verdict,
+  `drafterPending`/`drafterWithheld`, `speculativeMethod`, `contextChoice`,
+  served context and `residencyState`. It does not change Magnitude settings;
+  it exits non-zero with an explicit `error` when the required model, loaded
+  model state (`Ready`), DFlash drafter, context 8192, compact-context flag,
+  or reasoning effort is missing or wrong.
+* `scripts/benchmark_local_interpretation.py` measures the template/schema
+  floor with two calibration prompts, then warms the prompt cache with two
+  identical compact-default warm-up prompts and requires a cache hit on the
+  second call. Warm-up errors and missing cache hits are reported in `warmup`
+  and fail the run.
+  The report `ok` flag and exit code require all accuracy checks, template
+  tokens <=487, average total <5 s, average TTFT <2 s, preflight `ok` and warm-up
+  `ok`; a latency or template miss is never reported as a pass.
+* Reproducible benchmark command (Git Bash), matching the env example:
+
+```bash
+ULTRON_LOCAL_PROVIDER=magnitude \
+ULTRON_MAGNITUDE_BASE_URL=http://127.0.0.1:10100/inference/v1 \
+ULTRON_LOCAL_MODEL_ID=hf:nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-4GB/Nemotron-3.5-Bolt-E4B-Q4_K_M.gguf \
+ULTRON_LOCAL_REASONING_EFFORT=none \
+ULTRON_LOCAL_COMPACT_CONTEXT=1 \
+.venv/Scripts/python.exe scripts/benchmark_local_interpretation.py
+```
+
 * `tests/orchestrator/test_local_benchmark.py` checks that the token parts sum
   to each case total, that date/time is absent from the baseline template, that
   crafted duplicate or invented operations make the report `ok` flag false,
   that empty result states fail safely instead of crashing, and that the
   benchmark's temporary Git project satisfies the runnable path policy, and
-  that draining the benchmark skips queued planning jobs. The benchmark drains
-  only the interactive interpretation lane so Agent Run lifecycle changes
-  cannot alter Work Item state during a no-op case; its JSON report includes a
+  that draining the benchmark skips queued planning jobs. It also covers the
+  target thresholds, Magnitude preflight pass/fail cases (compact disabled,
+  thinking enabled, wrong model, wrong context, drafter off and unreadable
+  state), and warm-up failure/cache-hit reporting. The benchmark drains only
+  the interactive interpretation lane so Agent Run lifecycle changes cannot
+  alter Work Item state during a no-op case; its JSON report includes a
   `fixture` field and a `limitations` field.
 * `tests/orchestrator/test_notifications.py` covers immediate background
   acknowledgement, continued prompts while a mission runs, active-job status
@@ -254,14 +290,37 @@ Live six-utterance benchmark:
 
 * **6/6 schema compliant, 6/6 semantically correct**, 0 duplicate or invented
   operations and `token_split_valid: true`.
-* Latest run: average prompt tokens **913.7**, average total latency **4.440 s**,
-  average time to first token **1.860 s**. Per-case prompt tokens were 889-925;
-  context plus utterance was 74.7 tokens on average (50.0-86.0).
-* The benchmark warms the provider with the static floor prompt before case 1.
-  With a cold model cache, case 1 is slower (about 6.9 s TTFT and 9.8 s total
-  in the tuning runs); the averages above are warm-cache measurements. The
-  latency targets also depend on the DFlash drafter: without it generation is
-  about 10 tokens/s and the 5 s / 2 s targets are not met.
+* Five consecutive live runs with the command above passed all targets:
+  average prompt tokens **833.7-835.0**, average total latency **4.409-4.482 s**,
+  average time to first token **1.732-1.778 s**, template **450** tokens. Per-case
+  prompt tokens were 808-847; context plus utterance was 30.7-32.0 tokens on
+  average. Preflight reported `ok: true` with `residencyState: Ready`, model
+  context 8192, DFlash drafter Auto/present, served speculative method DFlash
+  and Fixed 8192 context; warm-up reported `ok: true` with a prompt cache hit
+  (811 cached tokens, 758 cached prompt tokens on each case). A live run after
+  a `Start Ultron.cmd` cold start also passed all targets with 6/6 schema, 6/6
+  semantic, 0 duplicate/invented operations, **834.7** average prompt tokens,
+  **4.995 s** average total and **1.869 s** average TTFT.
+* The benchmark measures the template/schema floor with two calibration prompts,
+  then warms the provider with two identical compact-default prompts that have
+  a non-empty dummy utterance before case 1 and fails if warm-up errors or the
+  second call has no prompt-cache hit. The non-empty utterance makes Magnitude
+  cache the full shared static prefix (766 tokens on each case) even after a
+  cold model load; before this, case 1 could see only a partial cache (about
+  6.9 s TTFT and 9.8 s total in tuning runs). The averages above are warm-cache
+  measurements. The first local message after a fresh-home `Start Ultron.cmd`
+  cold start took 14.78 s total and 13.02 s TTFT because the prompt cache was
+  still cold: launcher completion confirms Magnitude is `Ready`, not that
+  inference is warmed. The benchmark warms the provider in its own preflight.
+  With compact mode and the shortened tail, cases 1 and 3 fit in one 64-token
+  prefill chunk (about 1.1-1.2 s TTFT), while the cases with an active Work Item
+  need two chunks (about 2.0-2.15 s); the average still has about 0.22-0.27 s
+  margin under the 2 s target. The latency targets also depend on the DFlash
+  drafter: without it generation is about 10 tokens/s and the 5 s / 2 s targets
+  are not met. Deliberately running with `ULTRON_LOCAL_COMPACT_CONTEXT=0` or
+  with Magnitude's drafter off makes the preflight exit 2 with an explicit
+  message naming the missing setting; a `Stopped` model is rejected before
+  inference with a residency error.
 
 Prompt token breakdown, measured with Magnitude's own `usage.prompt_tokens`
 (the template baseline has empty context, date/time and utterance; the runtime
@@ -269,25 +328,31 @@ date/time and timezone are counted only in the conversation context):
 
 | Component | Tokens | Share |
 |---|---:|---:|
-| Stored prompt template | 486 | 53.19% |
-| Domain schema | 353 | 38.63% |
-| Conversation context plus utterance (includes runtime date/time) | 74.7 | 8.18% |
+| Stored prompt template | 450 | 53.98% |
+| Domain schema | 353 | 42.34% |
+| Conversation context plus utterance (includes runtime date/time) | 30.7 | 3.68% |
 | Conversation history | 0 | 0% |
-| **Total** | **913.7** | **100%** |
+| **Total** | **833.7** | **100%** |
 
-The parts sum exactly to the total.
+The parts sum exactly to the total (representative first run; across five runs
+the template and schema stay 450 and 353 and context plus utterance is
+30.7-32.0).
 
-The irreducible template plus schema floor is **839 tokens (91.82%)**. The stored template alone is **486 tokens**, below the prior compact target of about
+The irreducible template plus schema floor is **803 tokens (96.32%)**. The stored template alone is **450 tokens**, below the compact target of about
 487 prompt tokens. The compact template uses four short one-line examples and
 keeps the controlled operation forms. The domain schema is 353 tokens and keeps
 the operation forms, required fields and enums; duplicated schema prose was
 removed. In compact mode context is bounded to the resolved active Work Item
 (its id, title, priority and version) plus runtime date/time and the utterance;
-no recent history, recent entities or relevant list is sent. Compact mode is a
-latency option: full context remains the default, and details such as `due_at`
-or `description` are not sent in compact mode. Prompt total varies slightly
-between runs because the rendered context includes the runtime date, time,
-timezone and the model's own applied Work Item changes.
+no recent history, recent entities or relevant list is sent, empty optional
+and active/pending lines are omitted, and the clock/timezone tail is shortened
+to `NOW:<YYYY-MM-DD HH:MM> <TZ>`. Compact mode is a latency option: the
+`ultron` server configuration defaults it off, while `Start Ultron.cmd` sets
+`ULTRON_LOCAL_COMPACT_CONTEXT=1` when the env file does not set it; set it to
+`0` to send full context. Details such as `due_at` or `description` are not
+sent in compact mode. Prompt total varies slightly between runs because the rendered
+context includes the runtime time, timezone and the model's own applied Work
+Item changes.
 
 The duplicate/invented-operation check compares each case against its expected
 operations and created-task count. It flags a repeated operation name or extra
@@ -297,18 +362,21 @@ focused test exercises crafted repeated-operation, extra-created-task,
 unrequested-operation and no-op-store-change samples; each sets the report
 `ok` flag to false.
 
-Targets were 100% schema compliance, 6/6 semantic correctness, 0 duplicate or
-invented operations, 0 incorrect ambiguity resolution, under 5 s average total
-latency and under 2 s average time to first token. The schema, semantic and
-warm-cache latency targets are met; ambiguity resolution is covered by the
-deterministic test suite, not by the six live cases. The latency targets require
-the DFlash drafter, compact context and a warm prompt cache; a cold first request
-after model load does not meet the 2 s TTFT target.
+Targets are 100% schema compliance, 6/6 semantic correctness, 0 duplicate or
+invented operations, 0 incorrect ambiguity resolution, template tokens <=487,
+under 5 s average total latency and under 2 s average time to first token. The
+schema, semantic and warm-cache latency targets are met; ambiguity resolution is
+covered by the deterministic test suite, not by the six live cases. The script
+enforces the template and latency targets in the report `ok` flag and exit code:
+these are `ok: false` and exit 1 on a miss. The latency targets require the
+DFlash drafter, compact context and a warm prompt cache; a cold first request
+after model load does not meet the 2 s TTFT target. The preflight command fails
+before inference when any required setting is missing or wrong.
 
 The Work Item contract added creation, update and cancellation operations, so
 prompt tokens grew from the earlier mission/task pass (1190.3 average) to
-1486.3-1511.3 average before the compact setup and 908.8 with it, with schema
-compliance and semantic correctness staying 6/6 and 0 duplicate/invented
+1486.3-1511.3 average before the compact setup and 833.7-835.0 with it, with
+schema compliance and semantic correctness staying 6/6 and 0 duplicate/invented
 operations. The calibration baseline is fully empty, so runtime date/time and
 rendered context count in context instead of template.
 Final post-audit checks
