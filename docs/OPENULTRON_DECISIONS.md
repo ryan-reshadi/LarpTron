@@ -613,4 +613,58 @@ sleeping check fails with a timeout reason while the canonical head, files and
 tree stay unchanged and the staging directory is empty.
 
 **Revisit when:** checks need a network policy or an OS sandbox; that is a larger
-change than this record.
+change than this record. The filesystem part was audited in D-021.
+
+---
+
+## D-021 Check filesystem confinement is not achieved; the canonical project is
+fingerprinted
+
+**Date:** 2026-12-15
+**Status:** accepted, with a known unmet requirement
+
+**Context:** D-020 gave a check a minimal environment, the staging tree as its
+working directory and a bounded timeout. That is not confinement. A check still
+runs as the server's account. An audit of the paths a check can take found three
+ways out of the staging tree that no Python-level control can close: an absolute
+path, a relative path with enough `..` levels, and a junction (Windows, no
+privilege needed) or a symlink inside the tree. The staging worktree also shares
+the project's object store, configuration and hooks, so a check can change the
+canonical repository without ever naming its worktree.
+
+**Chosen approach:** Stop implying that checks are confined. Enforce what the
+process boundary can enforce, and detect the rest where it matters:
+
+* refuse a staging root inside the project, and a staging tree that is missing,
+  has moved between commands, or resolves into the canonical project;
+* fingerprint the canonical project before and after every check (`HEAD`,
+  `git status`, refs, worktree list, `.git/config`, `.git/hooks`) and fail the
+  change, without integrating, when any of them changed;
+* in the failure reason, tell the operator to run `git -C <project> status` and
+  undo the change, because the write is not undone automatically.
+
+**Why:** Moving the working directory, filtering the environment and checking a
+command string cannot stop code that builds an absolute path at runtime. A real
+boundary needs a mechanism this mission excludes: a separate OS account, a
+container, or an AppContainer or restricted-token launcher with an ACL grant on
+the staging tree. An AppContainer profile would also need read access to the
+interpreter, the virtual environment and TEMP, and the project would still sit
+inside the same profile; that is a permission redesign, not a wrapper.
+
+**Rejected alternatives:** A command-string scraper for absolute paths
+(bypassable, and the mission forbids a fake sandbox); copying the check into a
+clone (the mission preserves the worktree model, and a clone is just as
+reachable); auto-reverting a canonical change (would discard the operator's own
+uncommitted work).
+
+**Evidence:** `tests/cim/test_cim_check_filesystem.py` asserts that an absolute
+read and write, a computed deep relative read and write, and a junction read and
+write **succeed**, and that a change that writes the canonical worktree, config,
+refs or a hook is detected and fails. The symlink test is skipped on this
+Windows account (`WinError 1314`); the junction test covers the same property.
+`tests/cim/test_cim_check_isolation.py` keeps the environment and
+working-directory guarantees.
+
+**Revisit when:** an OS boundary is available. Then add a test that an escape
+attempt is denied, and the fingerprint becomes a backstop instead of the
+control.

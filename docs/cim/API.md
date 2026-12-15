@@ -65,6 +65,13 @@ class RepositoryPort(Protocol):
     def run_checks(self, staging_path: str, commands: list[str]) -> list[TestEvidence]: ...
 ```
 
+`GitRepository.run_checks` refuses a staging tree that is missing, that moved
+between commands, or that resolves inside the canonical project. Before and
+after each command it compares a fingerprint of the canonical project (`HEAD`,
+status, refs, worktree list, `.git/config`, `.git/hooks`); a change fails the
+change with `a project check was stopped: ...`. The check itself is not
+filesystem-confined; see [README.md](README.md#what-a-check-can-reach).
+
 `PersistencePort` (`save`, `load`, `list`, `append_audit`, `read_audit`),
 `CheckRunnerPort`, `ReviewPort` (`review(ReviewRequest) -> ReviewVerdict`),
 `RevisionDispatcherPort` (`request_revision(RevisionRequest) -> bool`) and

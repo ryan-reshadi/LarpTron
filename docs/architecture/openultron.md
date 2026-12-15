@@ -265,21 +265,35 @@ the requirements for reaching it from a phone without exposing the machine.
   integration), but it cannot confine an arbitrary shell command the model
   chooses to run. Configure OpenCode's permissions and use a dedicated account
   for live missions. This is the largest remaining security gap.
-* **Checks run confined.** A check command runs in the staging tree, with a
-  minimal allowlisted environment — platform essentials (search path, temporary
-  directory, home), every `ULTRON_*` value and the names listed in
-  `ULTRON_CHECK_ENV_PASSTHROUGH` — never a copy of the server's environment. A
-  name that looks like a credential (`KEY`, `TOKEN`, `SECRET`, `PASSWORD`,
-  `CREDENTIAL`) is never passed, even when listed. The working directory is the
-  staging worktree, so a relative path reaches the staged copy and not the
-  source checkout. `ULTRON_CHECK_TIMEOUT` (default 900 s) bounds each check; a
-  timeout stops the check's whole process tree, fails the change with
+* **A check gets a small environment, a fixed working directory and a timeout —
+  not a filesystem sandbox.** Three properties, tested separately:
+  1. *Environment:* the platform allowlist (search path, temporary directory,
+     home), every `ULTRON_*` value and the names in
+     `ULTRON_CHECK_ENV_PASSTHROUGH`. A name that looks like a credential
+     (`KEY`, `TOKEN`, `SECRET`, `PASSWORD`, `CREDENTIAL`) is never passed, even
+     when listed.
+  2. *Working directory:* the check starts in the staging worktree and its
+     children inherit it. The CIM refuses a missing staging tree, a staging
+     path that resolves into the canonical project, a staging root inside the
+     project and a staging tree that moves between commands.
+  3. *Filesystem:* none. The check runs as the server's account, so an absolute
+     path, a computed deep relative path and a junction or symlink inside the
+     tree reach outside staging; the adversarial tests assert that those reads
+     and writes **succeed**.
+  The strongest available safeguard is detection. A staging worktree shares the
+  project's object store, configuration and hooks, so before and after each
+  check the CIM fingerprints HEAD, the worktree status, refs, the worktree
+  list, `.git/config` and `.git/hooks`. A check that changes any of them fails
+  the change with `a project check was stopped: the canonical project changed`;
+  nothing is integrated, and the staging tree is removed as after any failure.
+  `.git/index` and loose objects are not covered, and a write outside the
+  canonical project is invisible. The fingerprint covers the check's own run;
+  a check that leaves a background process can write after it. Real
+  confinement needs an OS boundary; see D-018 and D-021.
+* `ULTRON_CHECK_TIMEOUT` (default 900 s) bounds each check; a timeout stops the
+  check's whole process tree, fails the change with
   `required checks failed: <command> (timed out after N s)`, and the staging
   tree is removed in the same way as any other failed check.
-* A check is still a shell command line by design. Confinement here is the
-  environment, the working directory and the timeout — not an OS sandbox.
-  A check can still read any absolute path the account can read; the
-  implementer model has the same property (see D-018).
 * Provider, editor and voice integrations are out of scope for a mission run;
   the API and CLI are the surface.
 * The `fake` runtime exists for tests only and is never selected implicitly.
