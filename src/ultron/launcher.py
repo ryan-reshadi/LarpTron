@@ -2,17 +2,19 @@
 
 Starts every local service Ultron needs, in order:
 
-1. OpenCode's background service (discovered through its CLI). When no service
+1. Magnitude on loopback, starting the CLI when needed and waiting for the
+   configured local model to be loaded and Ready.
+2. OpenCode's background service (discovered through its CLI). When no service
    can be found, the API falls back to a private ``opencode serve`` per
    workspace.
-2. The Ultron API server on 127.0.0.1:8000 with the orchestrator runtime set to
-   ``opencode`` and settings loaded from ``~/.openjarvis/orchestrator.env``.
-3. The HUD (Vite dev server) on localhost:5173.
+3. The Ultron API server on 127.0.0.1:8000 with the orchestrator runtime set to
+   ``opencode`` and settings loaded from ``orchestrator.env``.
+4. The HUD (Vite dev server) on localhost:5173.
 
-Already-running services are reused. An idle Ultron API server that runs
-without the OpenCode runtime is restarted so the configured runtime applies.
-Progress is written to ``~/.openjarvis/start.log`` because ``pythonw`` has no
-console.
+Already-running services are reused. An idle Ultron API server whose runtime or
+configuration differs is restarted so the configured settings apply. Progress
+is written to ``<home>/start.log`` (``~/.openjarvis`` unless ``ULTRON_HOME`` is
+set) because ``pythonw`` has no console.
 """
 
 from __future__ import annotations
@@ -31,11 +33,21 @@ import time
 import webbrowser
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 import httpx
 
 ROOT = Path(__file__).resolve().parents[2]
-HOME_DIR = Path.home() / ".openjarvis"
+
+
+def _default_home() -> Path:
+    override = os.environ.get("ULTRON_HOME", "").strip()
+    if override:
+        return Path(override).expanduser()
+    return Path.home() / ".openjarvis"
+
+
+HOME_DIR = _default_home()
 API_PORT = 8000
 HUD_PORT = 5173
 NOWIN = getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -43,10 +55,21 @@ NEW_GROUP = getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
 LOG = logging.getLogger("ultron.launcher")
 
 _ENV_KEY = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_ENV_PLACEHOLDER = re.compile(r"%([A-Za-z_][A-Za-z0-9_]*)%")
+_DEFAULT_MAGNITUDE_ENDPOINTS = {
+    "http://127.0.0.1:10100/inference/v1",
+    "http://localhost:10100/inference/v1",
+}
 
 
 def _truthy(value: str | None) -> bool:
     return (value or "").strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _expand_env_placeholders(value: str) -> str:
+    return _ENV_PLACEHOLDER.sub(
+        lambda match: os.environ.get(match.group(1), match.group(0)), value
+    )
 
 
 def load_env_file(path: Path) -> None:
@@ -68,6 +91,7 @@ def load_env_file(path: Path) -> None:
         value = value.strip()
         if len(value) >= 2 and value[0] == value[-1] and value[0] in {"'", '"'}:
             value = value[1:-1]
+        value = _expand_env_placeholders(value)
         if value:
             os.environ.setdefault(key, value)
 
@@ -138,32 +162,74 @@ def _preflight_free_registry(log: logging.Logger) -> bool:
     return True
 
 
-def _preflight_magnitude(log: logging.Logger) -> bool:
-    """Verify Magnitude is running and lists the configured local model.
+def _configured_magnitude() -> tuple[str, str]:
+    from ultron.orchestrator.config import (
+        DEFAULT_LOCAL_MODEL_ID,
+        DEFAULT_MAGNITUDE_BASE_URL,
+    )
 
-    The launcher never starts Magnitude and never downloads a model.
-    """
     base_url = (
-        os.environ.get("ULTRON_MAGNITUDE_BASE_URL")
-        or "http://127.0.0.1:10100/inference/v1"
+        os.environ.get("ULTRON_MAGNITUDE_BASE_URL") or DEFAULT_MAGNITUDE_BASE_URL
     ).strip().rstrip("/")
     model = (
-        os.environ.get("ULTRON_LOCAL_MODEL_ID")
-        or "hf:nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-4GB/"
-        "Nemotron-3.5-Bolt-E4B-Q4_K_M.gguf"
+        os.environ.get("ULTRON_LOCAL_MODEL_ID") or DEFAULT_LOCAL_MODEL_ID
     ).strip()
+    return base_url, model
+
+
+def _magnitude_rpc(
+    origin: str, acn_id: str, tag: str, timeout: float
+) -> Any:
+    body = (
+        json.dumps(
+            {
+                "_tag": "Request",
+                "id": "1001",
+                "tag": tag,
+                "payload": {},
+                "headers": [],
+            }
+        )
+        + "\n"
+    )
+    response = httpx.post(
+        f"{origin}/rpc",
+        content=body,
+        headers={
+            "Content-Type": "application/ndjson",
+            "x-magnitude-acn-id": acn_id,
+        },
+        timeout=timeout,
+    )
+    response.raise_for_status()
+    for line in response.text.splitlines():
+        if not line.strip():
+            continue
+        message = json.loads(line)
+        if not isinstance(message, dict):
+            continue
+        if message.get("_tag") == "Defect":
+            raise ValueError(f"Magnitude RPC {tag} failed: {message.get('defect')}")
+        if message.get("_tag") != "Exit":
+            continue
+        exit_value = message.get("exit")
+        if isinstance(exit_value, dict) and exit_value.get("_tag") == "Success":
+            return exit_value.get("value")
+        raise ValueError(f"Magnitude RPC {tag} failed: {exit_value}")
+    raise ValueError(f"Magnitude RPC {tag} returned no Exit message")
+
+
+def _magnitude_ready(
+    base_url: str, model: str, *, timeout: float = 3.0
+) -> tuple[bool, str]:
+    """Return whether Magnitude has the configured model loaded and Ready."""
+    base = base_url.rstrip("/")
     try:
-        response = httpx.get(f"{base_url}/models", timeout=3.0)
+        response = httpx.get(f"{base}/models", timeout=timeout)
         response.raise_for_status()
         payload = response.json()
     except (httpx.HTTPError, ValueError) as exc:
-        log.error(
-            "Magnitude is not reachable at %s (%s); start Magnitude manually "
-            "and try again",
-            base_url,
-            exc,
-        )
-        return False
+        return False, f"Magnitude is not reachable at {base} ({exc})"
     rows = payload.get("data") if isinstance(payload, dict) else None
     models = [
         str(item.get("id") or "")
@@ -171,16 +237,173 @@ def _preflight_magnitude(log: logging.Logger) -> bool:
         if isinstance(item, dict)
     ]
     if model not in models:
+        return False, (
+            f"Configured local model {model} is not listed by Magnitude at {base}; "
+            f"available: {', '.join(models) or 'none'}"
+        )
+    parsed = urlparse(base)
+    if not parsed.scheme or not parsed.netloc:
+        return False, f"Magnitude base URL is invalid: {base}"
+    origin = f"{parsed.scheme}://{parsed.netloc}"
+    try:
+        health_response = httpx.get(f"{origin}/health", timeout=timeout)
+        health_response.raise_for_status()
+        health = health_response.json()
+        acn_id = str(health.get("id") or "").strip() if isinstance(health, dict) else ""
+        if not acn_id:
+            return False, "Magnitude /health did not report an ACN id"
+        catalog = _magnitude_rpc(origin, acn_id, "GetModelCatalog", timeout)
+    except (httpx.HTTPError, ValueError) as exc:
+        return False, f"Could not verify the loaded model at {origin}: {exc}"
+    entries = catalog.get("models") if isinstance(catalog, dict) else None
+    product: dict[str, Any] | None = None
+    for entry in entries or []:
+        candidate = entry.get("product") if isinstance(entry, dict) else None
+        if isinstance(candidate, dict) and candidate.get("modelId") == model:
+            product = candidate
+            break
+    if product is None:
+        return False, f"Configured local model {model} is not in the Magnitude catalog"
+    acquisition = product.get("acquisitionState")
+    acquisition = acquisition if isinstance(acquisition, dict) else {}
+    residency = acquisition.get("residencyState")
+    residency_tag = residency.get("_tag") if isinstance(residency, dict) else None
+    if residency_tag != "Ready":
+        return False, (
+            f"Configured local model {model} is not loaded yet "
+            f"(residencyState={residency_tag or 'unknown'}); waiting for Ready"
+        )
+    return True, ""
+
+
+def _log_magnitude_ready(
+    log: logging.Logger, base_url: str, model: str
+) -> None:
+    log.info(
+        "Magnitude verified at %s with local model %s loaded and Ready",
+        base_url,
+        model,
+    )
+
+
+def _find_magnitude_cli() -> str | None:
+    override = os.environ.get("ULTRON_MAGNITUDE_COMMAND", "").strip()
+    if override:
+        candidate = Path(override).expanduser()
+        if candidate.is_file():
+            return str(candidate)
+        return shutil.which(override)
+    found = shutil.which("magnitude")
+    if found:
+        return found
+    local = os.environ.get("LOCALAPPDATA")
+    if not local and os.name == "nt":
+        local = str(Path.home() / "AppData" / "Local")
+    candidates: list[Path] = []
+    if local:
+        programs = Path(local) / "Programs"
+        candidates.extend(
+            [
+                programs / "Magnitude CLI" / "magnitude.exe",
+                programs / "Magnitude CLI" / "magnitude",
+                programs / "Magnitude" / "magnitude.exe",
+            ]
+        )
+    for candidate in candidates:
+        if candidate.is_file():
+            return str(candidate)
+    return None
+
+
+def _ensure_magnitude(log: logging.Logger) -> bool:
+    if os.environ.get("ULTRON_LOCAL_PROVIDER", "").strip().lower() == "none":
+        return True
+    base_url, model = _configured_magnitude()
+    ready, reason = _magnitude_ready(base_url, model)
+    if ready:
+        _log_magnitude_ready(log, base_url, model)
+        return True
+    if base_url not in _DEFAULT_MAGNITUDE_ENDPOINTS:
         log.error(
-            "Configured local model %s is not listed by Magnitude at %s; "
-            "available: %s",
-            model,
+            "Magnitude is not ready at %s (%s); the configured endpoint "
+            "requires manual startup",
             base_url,
-            ", ".join(models) or "none",
+            reason,
         )
         return False
-    log.info("Magnitude verified at %s with local model %s", base_url, model)
-    return True
+    cli = _find_magnitude_cli()
+    if not cli:
+        log.error(
+            "Magnitude CLI is missing from PATH and from the standard "
+            "install locations"
+        )
+        return False
+    log.info("Magnitude needs startup: %s", reason)
+    log_path = HOME_DIR / "magnitude.log"
+    with open(log_path, "ab") as out:
+        if not _port_open("127.0.0.1", 10100):
+            log.info("Starting Magnitude with %s", cli)
+            try:
+                process = subprocess.Popen(
+                    [cli, "serve"],
+                    stdin=subprocess.DEVNULL,
+                    stdout=out,
+                    stderr=subprocess.STDOUT,
+                    creationflags=NOWIN | NEW_GROUP,
+                )
+            except OSError as exc:
+                log.error("Could not start Magnitude: %s", exc)
+                return False
+            deadline = time.monotonic() + 90
+            while not _port_open("127.0.0.1", 10100):
+                if process.poll() is not None:
+                    log.error(
+                        "Magnitude exited during startup with code %s; see %s",
+                        process.returncode,
+                        log_path,
+                    )
+                    return False
+                if time.monotonic() >= deadline:
+                    log.error(
+                        "Magnitude did not open port 10100 within 90 s; see %s",
+                        log_path,
+                    )
+                    return False
+                time.sleep(0.5)
+        if "residencyState=Loading" in reason:
+            log.info("Waiting for Magnitude model %s to finish loading", model)
+        else:
+            log.info("Loading configured Magnitude model %s", model)
+            try:
+                result = subprocess.run(
+                    [cli, "models", "load", model],
+                    stdin=subprocess.DEVNULL,
+                    stdout=out,
+                    stderr=subprocess.STDOUT,
+                    creationflags=NOWIN,
+                    timeout=180,
+                    check=False,
+                )
+            except (OSError, subprocess.SubprocessError) as exc:
+                log.error("Could not load the Magnitude model: %s", exc)
+                return False
+            if result.returncode:
+                log.error(
+                    "Magnitude model load exited with code %s; see %s",
+                    result.returncode,
+                    log_path,
+                )
+                return False
+    deadline = time.monotonic() + 120
+    last_reason = reason
+    while time.monotonic() < deadline:
+        ready, last_reason = _magnitude_ready(base_url, model)
+        if ready:
+            _log_magnitude_ready(log, base_url, model)
+            return True
+        time.sleep(0.5)
+    log.error("Magnitude model did not become Ready: %s", last_reason)
+    return False
 
 
 def _port_open(host: str, port: int) -> bool:
@@ -191,10 +414,12 @@ def _port_open(host: str, port: int) -> bool:
         return False
 
 
-def _api_status(port: int = API_PORT) -> dict[str, Any] | None:
+def _api_status(
+    port: int = API_PORT, path: str = "/api/status"
+) -> dict[str, Any] | None:
     try:
         response = httpx.get(
-            f"http://127.0.0.1:{port}/api/status", timeout=3.0
+            f"http://127.0.0.1:{port}{path}", timeout=3.0
         )
     except httpx.HTTPError:
         return None
@@ -339,14 +564,43 @@ def _stop_ultron_listener(port: int, log: logging.Logger) -> bool:
     return False
 
 
+def _expected_api_config() -> dict[str, Any]:
+    from ultron.orchestrator.config import OrchestratorConfig
+
+    return OrchestratorConfig.from_env().to_public_dict()
+
+
+def _api_readiness_issues(status: dict[str, Any]) -> list[str]:
+    issues: list[str] = []
+    if status.get("runtime") != "opencode":
+        issues.append(f"runtime={status.get('runtime')}")
+    if not (status.get("models") or []):
+        issues.append("no models")
+    if status.get("started") is not True:
+        issues.append("not started")
+    expected = _expected_api_config()
+    actual = status.get("config")
+    if not isinstance(actual, dict):
+        issues.append("config missing")
+    else:
+        changed = sorted(
+            key
+            for key, value in expected.items()
+            if actual.get(key) != value
+        )
+        if changed:
+            issues.append("config differs: " + ", ".join(changed))
+    return issues
+
+
 def _ensure_api(
     log: logging.Logger, *, per_workspace_servers: bool = False
 ) -> bool:
     status = _api_status()
     if status is not None:
-        runtime = status.get("runtime")
+        issues = _api_readiness_issues(status)
         models = status.get("models") or []
-        if runtime == "opencode" and models:
+        if not issues:
             log.info(
                 "Ultron API is already running on port %d with runtime=opencode "
                 "and %d model(s)",
@@ -356,20 +610,24 @@ def _ensure_api(
             return True
         if _server_busy(status):
             log.warning(
-                "Ultron API is busy with runtime=%s; not restarting it now", runtime
+                "Ultron API is busy but not ready (%s); not restarting it now",
+                "; ".join(issues),
             )
             return False
         log.info(
-            "Ultron API is running with runtime=%s and no usable OpenCode setup; "
-            "restarting it",
-            runtime,
+            "Ultron API needs a restart (%s)",
+            "; ".join(issues),
         )
         if not _stop_ultron_listener(API_PORT, log):
             log.error("Could not stop the existing Ultron API process")
             return False
     elif _port_open("127.0.0.1", API_PORT):
-        log.error("Port %d is held by a program that is not Ultron", API_PORT)
-        return False
+        legacy = _api_status(path="/api/missions/status")
+        if legacy is None or _server_busy(legacy):
+            log.error("Port %d is occupied by an unknown or busy service", API_PORT)
+            return False
+        if not _stop_ultron_listener(API_PORT, log):
+            return False
 
     python = ROOT / ".venv" / (
         "Scripts/python.exe" if os.name == "nt" else "bin/python"
@@ -408,15 +666,14 @@ def _ensure_api(
     deadline = time.monotonic() + 120
     while time.monotonic() < deadline:
         status = _api_status()
-        if status is not None and status.get("runtime") == "opencode":
+        if status is not None and not _api_readiness_issues(status):
             models = status.get("models") or []
-            if models:
-                log.info(
-                    "Ultron API is up on port %d with runtime=opencode and %d model(s)",
-                    API_PORT,
-                    len(models),
-                )
-                return True
+            log.info(
+                "Ultron API is up on port %d with runtime=opencode and %d model(s)",
+                API_PORT,
+                len(models),
+            )
+            return True
         time.sleep(0.5)
     log.error(
         "Ultron API did not become ready on port %d; see %s",
@@ -511,6 +768,7 @@ def main(argv: list[str] | None = None) -> int:
     )
     try:
         load_env_file(HOME_DIR / "orchestrator.env")
+        os.environ.setdefault("ULTRON_LOCAL_COMPACT_CONTEXT", "1")
         os.environ.setdefault("ULTRON_ORCHESTRATOR_RUNTIME", "opencode")
         os.environ.setdefault("ULTRON_PROJECT_ROOT", str(ROOT.parent))
         os.environ.setdefault("UV_NO_SYNC", "1")
@@ -522,11 +780,9 @@ def main(argv: list[str] | None = None) -> int:
                 "Add at least one verified free hosted model to "
                 f"{HOME_DIR / 'orchestrator-models.json'}"
             )
-        if not _preflight_magnitude(LOG):
+        if not _ensure_magnitude(LOG):
             raise RuntimeError(
-                "Magnitude is not ready. Start Magnitude on loopback with the "
-                "configured Nemotron model, then start Ultron again. "
-                "The launcher does not start or download models itself."
+                f"Magnitude is not ready. See {HOME_DIR / 'magnitude.log'}."
             )
         shared_opencode = _ensure_opencode(LOG)
         api_ok = _ensure_api(LOG, per_workspace_servers=not shared_opencode)

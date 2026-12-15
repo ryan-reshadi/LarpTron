@@ -40,12 +40,23 @@ milestones are committed and unchanged.
 - Free model registry and cold start: `~/.openjarvis/orchestrator-models.json`
   lists ten free OpenCode models and `~/.openjarvis/orchestrator.env` holds the
   local server settings. `Start Ultron.cmd` runs `ultron.launcher`, which loads
-  that env file, finds or starts the OpenCode service, starts or reuses the API
-  with `runtime=opencode`, starts or reuses the HUD, and opens the HUD. A full
-  cold start was verified from `Start Ultron.cmd` with the OpenCode Desktop app
-  closed, its background service stopped, and the API and HUD stopped: the
-  launcher restarted the OpenCode service with its CLI, then started the API
-  (`runtime=opencode`, ten models) and the HUD.
+  that env file (or `ULTRON_HOME/orchestrator.env`), starts Magnitude when
+  needed (CLI found on `PATH` or under `%LOCALAPPDATA%\Programs\Magnitude CLI`),
+  loads the configured model and waits until Magnitude reports catalog
+  residency `Ready`, finds or starts the OpenCode service, starts or reuses the
+  API with `runtime=opencode`, starts or reuses the HUD, and opens the HUD. The
+  launcher defaults `ULTRON_LOCAL_COMPACT_CONTEXT=1` when the env file leaves
+  it unset. Full cold start was verified from `Start Ultron.cmd` on 2026-12-15
+  with Magnitude, OpenCode, the API and the HUD stopped, in both an empty
+  temporary `ULTRON_HOME` and the normal home: each completed in about 33 s
+  with the model `Ready`, ten free models and schema v4 stores (the fresh home
+  seeded from the example registry), runtime `opencode`, local probe healthy,
+  local speech and TTS available, and HUD routes serving 200. A fresh-home
+  non-task message answered correctly with 813 compact prompt tokens and zero
+  Work Items (first reply 14.78 s total / 13.02 s TTFT with a cold prompt
+  cache); a warm rerun reused all four services with unchanged PIDs. The
+  launcher expands `%VAR%` values from `orchestrator.env` and restarts an idle
+  API whose runtime or effective config differs from the current environment.
 - Local text interpretation (2026-12-15): **implemented and live-tested against
   Magnitude on loopback** with Nemotron 3.5 Bolt E4B Q4_K_M. The prompt template
   is stored at `src/ultron/orchestrator/prompts/LOCAL_INTERPRETATION_PROMPT.md`;

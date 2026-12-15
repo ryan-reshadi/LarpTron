@@ -213,7 +213,7 @@ Without this, LarpTron answers with Ollama and `qwen2.5-coder:7b`.
 
 **Windows (one command, cold start):**
 
-Double-click **`Start Ultron.cmd`** (or run `.venv\Scripts\python.exe -m ultron.launcher --open`). It loads `~/.openjarvis/orchestrator.env`, finds or starts the OpenCode service, starts the Ultron API and HUD, and opens **http://localhost:5173/ultron**. Progress and errors go to `~/.openjarvis/start.log`; API and HUD output go to `~/.openjarvis/server.log` and `~/.openjarvis/hud.log`. Set `ULTRON_NO_BROWSER=1` to skip opening the browser.
+Double-click **`Start Ultron.cmd`** (or run `.venv\Scripts\python.exe -m ultron.launcher --open`). It loads `~/.openjarvis/orchestrator.env` (expanding `%VAR%` placeholders), starts Magnitude on its default loopback endpoint and loads the configured installed model until it is Ready, finds or starts OpenCode, starts the Ultron API and HUD, and opens **http://localhost:5173/ultron**. Running services are reused when their configuration matches; an idle API with stale runtime or config is restarted. Local interpretation starts with reasoning off and compact context by default; set `ULTRON_LOCAL_COMPACT_CONTEXT=0` to send full context. Set `ULTRON_LOCAL_PROVIDER=none` to skip Magnitude or `ULTRON_NO_BROWSER=1` to skip opening the browser. Startup progress goes to `~/.openjarvis/start.log`, with child output in `magnitude.log`, `server.log`, and `hud.log` in the same directory.
 
 The optional desktop voice UI (orb and tray icon, with OmniRoute) is still available separately:
 

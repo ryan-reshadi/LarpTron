@@ -253,31 +253,48 @@ block a mission while another free model has quota.
 ## Cold start
 
 `Start Ultron.cmd` runs `.venv\Scripts\pythonw.exe -m ultron.launcher --open`.
-The launcher loads `~/.openjarvis/orchestrator.env` as defaults and then:
+The launcher uses `~/.openjarvis` (or `ULTRON_HOME` when set) and loads its
+`orchestrator.env` as defaults (`%VAR%` placeholders are expanded from the
+environment), then:
 
-1. finds the running OpenCode 2.x service with the OpenCode CLI (starting its
+1. starts Magnitude on the default loopback endpoint when it is not running,
+   loading the configured model, and waits until Magnitude reports the model
+   loaded and `Ready`; the CLI is found on `PATH` or in
+   `%LOCALAPPDATA%\Programs\Magnitude CLI`;
+2. finds the running OpenCode 2.x service with the OpenCode CLI (starting its
    background service when needed);
-2. starts the Ultron API on `127.0.0.1:8000` with
-   `ULTRON_ORCHESTRATOR_RUNTIME=opencode`, or reuses a running API that already
-   has the OpenCode runtime and models (an idle API with another runtime is
-   restarted; a busy one is left alone);
-3. starts the HUD on `http://localhost:5173/` and opens
+3. starts the Ultron API on `127.0.0.1:8000` with
+   `ULTRON_ORCHESTRATOR_RUNTIME=opencode`, or reuses a running API only when its
+   runtime, models, started state and effective config match the current
+   environment (an idle mismatched API is restarted; a busy one is left alone);
+4. starts the HUD on `http://localhost:5173/` and opens
    `http://localhost:5173/ultron` unless `ULTRON_NO_BROWSER=1`.
 
-Running services are reused. `~/.openjarvis/start.log` records each step;
-`~/.openjarvis/server.log` and `~/.openjarvis/hud.log` hold the child output. If
-no OpenCode service is running and its CLI cannot start one, the launcher sets
+Running services are reused when their configuration matches. The launcher
+does not run an inference warm-up, so the first local reply after a cold start
+is slower while the prompt cache fills. The launcher defaults
+`ULTRON_LOCAL_COMPACT_CONTEXT=1` when the env file does not set it, matching
+the benchmark configuration; set it to `0` to send full context. It also
+defaults `ULTRON_LOCAL_REASONING_EFFORT=none`. `start.log` records each step;
+`magnitude.log`, `server.log` and `hud.log` hold the child output. If no
+OpenCode service is running and its CLI cannot start one, the launcher sets
 `ULTRON_OPENCODE_START_SERVER=1` so the API starts a private `opencode serve`
 for each workspace. On a first start the launcher creates
-`~/.openjarvis/orchestrator-models.json` from the example registry.
+`orchestrator-models.json` from the example registry, and the API creates its
+SQLite store and applies migrations in the home directory.
 
-A full cold start was verified from `Start Ultron.cmd` with the OpenCode
-Desktop app closed, its background service stopped (`service status` reported
-`stopped`), and the API and HUD stopped. The launcher started the OpenCode
-background service with the bundled CLI, `GET /api/info` returned 200 with
-version 2.5.1, the API came up with `runtime=opencode` and ten free models, and
-the HUD served `/ultron` with 200. Browser opening was skipped with
-`ULTRON_NO_BROWSER=1`.
+Cold start was verified on 2026-12-15 from `Start Ultron.cmd` with Magnitude,
+OpenCode, the API and the HUD stopped, in both an empty temporary
+`ULTRON_HOME` and the normal home. Each run completed in about 33 s; Magnitude
+reported the model `Ready` when the launcher finished, the fresh home received
+the ten-model registry and schema v4 SQLite stores, the API reported
+`runtime=opencode`, ten models, Magnitude with compact context and reasoning
+`none`, a healthy local probe and available local speech/TTS, and the HUD
+served `/ultron` with 200 (the removed API `/ui` returned 404). A fresh-home
+non-task message returned the correct answer with zero Work Items and 813
+prompt tokens; the first reply took 14.78 s total and 13.02 s TTFT with a cold
+prompt cache, while the benchmark's separate warm-up brings latency under its
+targets. A second run reused all four running services with unchanged PIDs.
 
 ## HTTP API
 
