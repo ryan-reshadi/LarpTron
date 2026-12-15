@@ -48,6 +48,29 @@ class TestWebSearchTool:
         monkeypatch.setitem(sys.modules, "ddgs", module)
         return client
 
+    def test_bounded_search_tries_an_alternate_after_empty_results(self, monkeypatch):
+        import time
+        from types import ModuleType
+
+        client = MagicMock()
+        client.text.side_effect = [
+            RuntimeError("No results found."),
+            [{"title": "Example", "href": "https://example.org", "body": "Evidence."}],
+        ]
+        module = ModuleType("ddgs")
+        module.DDGS = MagicMock(return_value=client)
+        exceptions = ModuleType("ddgs.exceptions")
+        exceptions.DDGSException = RuntimeError
+        monkeypatch.setitem(sys.modules, "ddgs", module)
+        monkeypatch.setitem(sys.modules, "ddgs.exceptions", exceptions)
+        tool = WebSearchTool(engine="duckduckgo", deadline=time.monotonic() + 5)
+        result = tool.execute(query="public question")
+        assert (
+            result.success and result.metadata["results"][0]["snippet"] == "Evidence."
+        )
+        assert client.text.call_count == 2
+        assert client.text.call_args.kwargs["backend"] == "auto"
+
     def test_spec_name_and_category(self):
         tool = WebSearchTool(api_key="test-key")
         assert tool.spec.name == "web_search"
@@ -1623,7 +1646,8 @@ class TestFirecrawlCredentialSafety:
                 f"https://example.test:{secret}" if failure == "url" else None
             ),
         )
-        monkeypatch.setattr(tool, "_duckduckgo_search", lambda *a: "Search fallback")
+        fallback = [{"title": "Search fallback", "url": "", "snippet": ""}]
+        monkeypatch.setattr(tool, "_duckduckgo_search", lambda *a: fallback)
         monkeypatch.setattr(tool, "_fetch_url", lambda *a: "Local fallback")
         monkeypatch.setattr("ultron.tools.web_search.check_ssrf", lambda url: None)
         query = "https://example.test/article" if mode == "scrape" else "test query"

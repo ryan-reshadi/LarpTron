@@ -22,7 +22,9 @@ a working install with quieter results.
 from __future__ import annotations
 
 import logging
+import math
 import os
+import time
 from typing import Any
 from urllib.parse import urljoin
 
@@ -88,6 +90,13 @@ _KEY_UPGRADE_HINT = (
 )
 
 
+def _format_hits(hits: list[dict[str, str]]) -> str:
+    return "\n\n---\n\n".join(
+        f"### {hit['title']}\nSource: {hit['url']}\nSummary: {hit['snippet']}"
+        for hit in hits
+    )
+
+
 class _WebSearchEngineError(RuntimeError):
     """An engine failed in a way that should be reported, not swallowed."""
 
@@ -105,6 +114,7 @@ class WebSearchTool(BaseTool):
         max_results: int = 5,
         *,
         engine: str | None = None,
+        deadline: float | None = None,
         youcom_api_key: str | None = None,
         serply_api_key: str | None = None,
         serply_location: str | None = None,
@@ -137,6 +147,7 @@ class WebSearchTool(BaseTool):
             self._firecrawl_api_url != FIRECRAWL_DEFAULT_API_URL
         )
         self._max_results = max_results
+        self._deadline = deadline
 
         requested = (engine or os.environ.get(ENGINE_ENV) or "auto").strip().lower()
         if requested not in ENGINES:
@@ -147,6 +158,14 @@ class WebSearchTool(BaseTool):
             )
             requested = "auto"
         self._engine = requested
+
+    def _search_timeout(self) -> float:
+        if self._deadline is None:
+            return 30.0
+        left = self._deadline - time.monotonic()
+        if left <= 0:
+            raise TimeoutError("Search deadline reached")
+        return min(left, 3.5)
 
     def _resolve_engine(self) -> str:
         """Resolve ``auto`` to a concrete engine from what the env can serve.
@@ -305,7 +324,7 @@ class WebSearchTool(BaseTool):
         return YOUCOM_KEYLESS_SEARCH_URL, headers
 
     @staticmethod
-    def _format_youcom_results(payload: dict[str, Any]) -> tuple[str, int]:
+    def _format_youcom_results(payload: dict[str, Any]) -> list[dict[str, str]]:
         """Render a You.com search payload in the shared result format.
 
         Web results come before news. Snippets carry the page text the agent
@@ -313,8 +332,7 @@ class WebSearchTool(BaseTool):
         has none.
         """
         results = payload.get("results") or {}
-        parts: list[str] = []
-        count = 0
+        hits: list[dict[str, str]] = []
         for section in ("web", "news"):
             for item in results.get(section) or []:
                 title = item.get("title") or "Untitled"
@@ -323,9 +341,8 @@ class WebSearchTool(BaseTool):
                 content = (
                     "\n".join(snippets) if snippets else item.get("description", "")
                 )
-                parts.append(f"### {title}\nSource: {url}\nSummary: {content}")
-                count += 1
-        return "\n\n---\n\n".join(parts), count
+                hits.append({"title": title, "url": url, "snippet": content})
+        return hits
 
     def _youcom_search(self, query: str, max_results: int) -> ToolResult:
         """Search via You.com, keyed when a key is set and keyless otherwise."""
@@ -338,7 +355,7 @@ class WebSearchTool(BaseTool):
                 url,
                 params={"query": query, "count": max_results},
                 headers=headers,
-                timeout=30.0,
+                timeout=self._search_timeout(),
             )
             response.raise_for_status()
             payload = response.json()
@@ -352,13 +369,13 @@ class WebSearchTool(BaseTool):
         except (httpx.HTTPError, ValueError) as exc:
             raise _WebSearchEngineError(f"You.com search failed: {exc}") from exc
 
-        formatted, count = self._format_youcom_results(payload)
+        hits = self._format_youcom_results(payload)
         return ToolResult(
             tool_name="web_search",
-            content=formatted or "No results found.",
+            content=_format_hits(hits) or "No results found.",
             success=True,
             metadata={
-                "num_results": count,
+                "num_results": len(hits), "results": hits,
                 "engine": "youcom",
                 "youcom_tier": "keyed" if keyed else "keyless",
             },
@@ -386,7 +403,7 @@ class WebSearchTool(BaseTool):
                     "User-Agent": YOUCOM_USER_AGENT,
                     "X-API-Key": self._youcom_api_key,
                 },
-                timeout=30.0,
+                timeout=self._search_timeout(),
             )
             response.raise_for_status()
             payload = response.json()
@@ -407,22 +424,20 @@ class WebSearchTool(BaseTool):
         return None
 
     @staticmethod
-    def _format_serply_results(payload: dict[str, Any]) -> tuple[str, int]:
+    def _format_serply_results(payload: dict[str, Any]) -> list[dict[str, str]]:
         """Render a Serply search payload in the shared result format.
 
         Only ``results`` is mapped. The payload also carries ``answers``,
         ``knowledge_graph`` and ``related_questions``, but those are filled for
         some queries and empty for others, so nothing here depends on them.
         """
-        parts: list[str] = []
-        count = 0
+        hits: list[dict[str, str]] = []
         for item in payload.get("results") or []:
             title = item.get("title") or "Untitled"
             url = item.get("link", "")
             content = item.get("description", "")
-            parts.append(f"### {title}\nSource: {url}\nSummary: {content}")
-            count += 1
-        return "\n\n---\n\n".join(parts), count
+            hits.append({"title": title, "url": url, "snippet": content})
+        return hits
 
     def _serply_search(self, query: str, max_results: int) -> ToolResult:
         """Search via Serply, which proxies Google.
@@ -446,7 +461,7 @@ class WebSearchTool(BaseTool):
                 SERPLY_SEARCH_URL,
                 params={"q": query, "num": max_results},
                 headers=headers,
-                timeout=30.0,
+                timeout=self._search_timeout(),
             )
             response.raise_for_status()
             payload = response.json()
@@ -462,13 +477,17 @@ class WebSearchTool(BaseTool):
         except (httpx.HTTPError, ValueError) as exc:
             raise _WebSearchEngineError(f"Serply search failed: {exc}") from exc
 
-        formatted, count = self._format_serply_results(payload)
-        metadata: dict[str, Any] = {"num_results": count, "engine": "serply"}
+        hits = self._format_serply_results(payload)
+        metadata: dict[str, Any] = {
+            "num_results": len(hits),
+            "results": hits,
+            "engine": "serply",
+        }
         if self._serply_location:
             metadata["serply_location"] = self._serply_location
         return ToolResult(
             tool_name="web_search",
-            content=formatted or "No results found.",
+            content=_format_hits(hits) or "No results found.",
             success=True,
             metadata=metadata,
         )
@@ -494,7 +513,7 @@ class WebSearchTool(BaseTool):
         return str(url), auth
 
     @staticmethod
-    def _format_firecrawl_results(payload: dict[str, Any]) -> tuple[str, int]:
+    def _format_firecrawl_results(payload: dict[str, Any]) -> list[dict[str, str]]:
         """Render a Firecrawl search payload in the shared result format.
 
         Only snippets are returned, each description cut to
@@ -505,17 +524,15 @@ class WebSearchTool(BaseTool):
         data = payload.get("data") if isinstance(payload, dict) else None
         if not isinstance(data, dict):
             data = {}
-        parts: list[str] = []
-        count = 0
+        hits: list[dict[str, str]] = []
         for item in data.get("web") or []:
             title = item.get("title") or "Untitled"
             url = item.get("url", "")
             content = item.get("description") or ""
             if len(content) > FIRECRAWL_SNIPPET_CHARS:
                 content = content[:FIRECRAWL_SNIPPET_CHARS].rstrip() + "…"
-            parts.append(f"### {title}\nSource: {url}\nSummary: {content}")
-            count += 1
-        return "\n\n---\n\n".join(parts), count
+            hits.append({"title": title, "url": url, "snippet": content})
+        return hits
 
     def _firecrawl_search(self, query: str, max_results: int) -> ToolResult:
         """Search via Firecrawl, or the instance at ``FIRECRAWL_API_URL``."""
@@ -534,7 +551,7 @@ class WebSearchTool(BaseTool):
                 },
                 headers=self._firecrawl_headers(),
                 auth=auth,
-                timeout=30.0,
+                timeout=self._search_timeout(),
             )
             response.raise_for_status()
             payload = response.json()
@@ -564,13 +581,17 @@ class WebSearchTool(BaseTool):
                 f"Firecrawl search failed ({type(exc).__name__})"
             ) from None
 
-        formatted, count = self._format_firecrawl_results(payload)
-        metadata: dict[str, Any] = {"num_results": count, "engine": "firecrawl"}
+        hits = self._format_firecrawl_results(payload)
+        metadata: dict[str, Any] = {
+            "num_results": len(hits),
+            "results": hits,
+            "engine": "firecrawl",
+        }
         if isinstance(payload, dict) and "creditsUsed" in payload:
             metadata["credits"] = payload["creditsUsed"]
         return ToolResult(
             tool_name="web_search",
-            content=formatted or "No results found.",
+            content=_format_hits(hits) or "No results found.",
             success=True,
             metadata=metadata,
         )
@@ -627,21 +648,37 @@ class WebSearchTool(BaseTool):
             text = text[:max_chars] + "\n\n[Content truncated]"
         return text
 
-    def _duckduckgo_search(self, query: str, max_results: int) -> str:
+    def _duckduckgo_search(self, query: str, max_results: int) -> list[dict[str, str]]:
         """Search using DuckDuckGo as fallback."""
         from ddgs import DDGS
 
-        ddgs = DDGS()
-        raw_results = list(ddgs.text(query, max_results=max_results))
+        if self._deadline is not None:
+            # Some DDGS transports require whole seconds. Ask its existing
+            # multi-engine backend for results inside the conversational budget.
+            ddgs = DDGS(timeout=math.ceil(self._search_timeout()))
+            from ddgs.exceptions import DDGSException
+
+            try:
+                raw_results = ddgs.text(
+                    query, max_results=max_results, backend="yahoo,google,bing,yandex"
+                )
+            except DDGSException as exc:
+                if "no results found" not in str(exc).lower():
+                    raise
+                raw_results = []
+            if not raw_results and self._deadline - time.monotonic() > 2:
+                other = DDGS(timeout=math.ceil(self._search_timeout()))
+                raw_results = other.text(query, max_results=max_results, backend="auto")
+        else:
+            raw_results = DDGS().text(query, max_results=max_results)
         results = []
         for r in raw_results:
             title = r.get("title", "Untitled")
             url = r.get("href", "")
             snippet = r.get("body", "")
-            results.append(f"### {title}\nSource: {url}\nSummary: {snippet}")
+            results.append({"title": title, "url": url, "snippet": snippet})
 
-        formatted = "\n\n---\n\n".join(results)
-        return formatted
+        return results
 
     def execute(self, **params: Any) -> ToolResult:
         query = params.get("query", "")
@@ -751,22 +788,23 @@ class WebSearchTool(BaseTool):
             max_results=max_results,
             search_depth="advanced",
             include_usage=True,
+            **({"timeout": self._search_timeout()} if self._deadline else {}),
         )
         results = response.get("results", [])
-        formatted_parts = []
+        hits = []
         for r in results:
             title = r.get("title", "Untitled")
             url = r.get("url", "")
             content = r.get("content", "") or r.get("snippet", "")
-            formatted_parts.append(f"### {title}\nSource: {url}\nSummary: {content}")
+            hits.append({"title": title, "url": url, "snippet": content})
 
-        formatted = "\n\n---\n\n".join(formatted_parts)
         return ToolResult(
             tool_name="web_search",
-            content=formatted or "No results found.",
+            content=_format_hits(hits) or "No results found.",
             success=True,
             metadata={
-                "num_results": len(results),
+                "num_results": len(hits),
+                "results": hits,
                 "engine": "tavily",
                 "credits": (response.get("usage") or {}).get("credits"),
             },
@@ -789,10 +827,11 @@ class WebSearchTool(BaseTool):
                 metadata["fallback_reason"] = reason
 
         try:
-            formatted = self._duckduckgo_search(query, max_results)
+            hits = self._duckduckgo_search(query, max_results)
+            metadata["results"] = hits
             return ToolResult(
                 tool_name="web_search",
-                content=formatted or "No results found.",
+                content=_format_hits(hits) or "No results found.",
                 success=True,
                 metadata=metadata,
             )
