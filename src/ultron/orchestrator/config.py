@@ -134,6 +134,7 @@ class OrchestratorConfig:
     local_prompt_path: str = ""
     local_max_recent_entities: int = 5
     local_max_relevant_entities: int = 10
+    local_compact_context: bool = False
 
     def __post_init__(self) -> None:
         if not self.lane_concurrency:
@@ -211,6 +212,9 @@ class OrchestratorConfig:
             ),
             local_max_relevant_entities=_int(
                 env, "ULTRON_LOCAL_MAX_RELEVANT_ENTITIES", 10, 1, 20
+            ),
+            local_compact_context=_bool(
+                env, "ULTRON_LOCAL_COMPACT_CONTEXT", False
             ),
         )
         overrides = env.get("ULTRON_LANE_CONCURRENCY")
@@ -344,6 +348,7 @@ class OrchestratorConfig:
             "local_timeout": self.local_timeout,
             "local_reasoning_effort": self.local_reasoning_effort,
             "local_prompt_path": self.local_prompt_path,
+            "local_compact_context": self.local_compact_context,
         }
 
 

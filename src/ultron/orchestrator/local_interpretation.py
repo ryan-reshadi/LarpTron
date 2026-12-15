@@ -246,6 +246,9 @@ class LocalInterpreter:
                 max_relevant=max_relevant,
                 now=now,
                 timezone_name=timezone_name,
+                compact=bool(
+                    getattr(self.config, "local_compact_context", False)
+                ),
             )
             prompt = render_interpretation_prompt(
                 self.template, context=context, utterance=text

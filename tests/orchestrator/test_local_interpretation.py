@@ -993,3 +993,52 @@ class TestProviderOutcomes:
         assert first.render_relevant() == "none"
         assert "Task 0" not in active_rendered
         assert "Task 0" not in first.render_recent()
+
+
+def test_compact_context_keeps_create_and_ambiguous_utterances_safe(
+    local, conversation: str
+):
+    harness, _ = local
+    store = harness.orchestrator.store
+    dashboard = store.create_work_item(
+        title="Finish the dashboard", conversation_id=conversation
+    )
+    docs = store.create_work_item(
+        title="Update the documentation", conversation_id=conversation
+    )
+    store.set_preference(
+        conversation,
+        STATE_KEY,
+        {
+            "active_entity": {"type": "task", "id": dashboard.task_id},
+            "recent_entities": [
+                {"type": "task", "id": dashboard.task_id},
+                {"type": "task", "id": docs.task_id},
+            ],
+            "pending_clarification": None,
+        },
+    )
+    create = build_local_context(
+        store,
+        conversation,
+        "Create a separate task to update the documentation",
+        compact=True,
+    )
+    assert create.active_entity is None
+    cancel = build_local_context(
+        store,
+        conversation,
+        "Cancel the update the documentation task",
+        compact=True,
+    )
+    assert cancel.active_entity is not None
+    assert cancel.active_entity["work_item_id"] == docs.task_id
+    assert cancel.recent_entities == []
+    assert cancel.relevant_entities == []
+    store.create_work_item(
+        title="Update the documentation site", conversation_id=conversation
+    )
+    ambiguous = build_local_context(
+        store, conversation, "Update the documentation", compact=True
+    )
+    assert len(ambiguous.relevant_entities) >= 2

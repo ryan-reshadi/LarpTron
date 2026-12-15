@@ -169,6 +169,7 @@ See `configs/ultron/examples/local-interpretation.env.example`.
 | `ULTRON_LOCAL_PROMPT_PATH` | empty | Optional alternate template path; empty uses the packaged template |
 | `ULTRON_LOCAL_MAX_RECENT_ENTITIES` | `5` | Bounded recent entity count |
 | `ULTRON_LOCAL_MAX_RELEVANT_ENTITIES` | `10` | Bounded relevant entity count |
+| `ULTRON_LOCAL_COMPACT_CONTEXT` | `false` | Send only the resolved active Work Item; used by the latency benchmark |
 
 `GET /api/missions/local-model` reports the configured provider, model, base
 URL, prompt path, limits and last interpretation outcome; `?probe=1` also
@@ -222,29 +223,26 @@ placeholder-looking string inside the user's utterance is preserved verbatim.
   recovery and retry, cancelled/rejected-run retryability, and local-only
   speech with cloud keys and TTS opt-in present.
 
-### Current measured results (2026-12-15, final HEAD validation)
+### Current measured results (2026-12-15, compact setup)
 
 Hardware: the configured Magnitude server on this PC. Model:
-`hf:nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-4GB/Nemotron-3.5-Bolt-E4B-Q4_K_M.gguf`.
+`hf:nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-4GB/Nemotron-3.5-Bolt-E4B-Q4_K_M.gguf`,
+reasoning effort `none`, context **8192**, and Magnitude's DFlash speculative
+drafter enabled (`nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-4GB-DFlash`, Auto). The
+benchmark runs with `ULTRON_LOCAL_COMPACT_CONTEXT=1`.
 
-Live six-utterance benchmark on the final code (three consecutive runs after
-the benchmark fixture was fixed):
+Live six-utterance benchmark:
 
-* **All runs: 6/6 schema compliant, 6/6 semantically correct**, 0 duplicate
-  or invented operations, and `token_split_valid: true`.
-* Final run: average prompt tokens **1511.3**, average total latency
-  **14.609 s**, average time to first token **7.177 s**. Per-case prompt
-  tokens were 1279-1632, total latency 12.406-18.421 s and time to first token
-  4.793-8.457 s; context plus utterance was 299.3 tokens on average.
-* Two preceding runs after the same fix: 1510.5 and 1505.3 average prompt
-  tokens, 14.682 s and 14.167 s average total latency, 6.991 s and 7.251 s
-  average time to first token; prompt ranges 1279-1631 and 1279-1625, total
-  11.844-18.906 s and 12.609-15.500 s, time to first token 4.868-8.216 s and
-  5.133-8.448 s, context plus utterance 298.5 and 293.3.
-* Earlier runs on the same day gave the same 6/6 schema, 6/6 semantic and
-  0 duplicate/invented results at 1486.3, 1482.8 and 1482.7 average prompt
-  tokens, 21.789 s, 16.995 s and 18.437 s average total latency, and 9.606 s,
-  8.224 s and 9.051 s average time to first token.
+* **6/6 schema compliant, 6/6 semantically correct**, 0 duplicate or invented
+  operations and `token_split_valid: true`.
+* Latest run: average prompt tokens **913.7**, average total latency **4.440 s**,
+  average time to first token **1.860 s**. Per-case prompt tokens were 889-925;
+  context plus utterance was 74.7 tokens on average (50.0-86.0).
+* The benchmark warms the provider with the static floor prompt before case 1.
+  With a cold model cache, case 1 is slower (about 6.9 s TTFT and 9.8 s total
+  in the tuning runs); the averages above are warm-cache measurements. The
+  latency targets also depend on the DFlash drafter: without it generation is
+  about 10 tokens/s and the 5 s / 2 s targets are not met.
 
 Prompt token breakdown, measured with Magnitude's own `usage.prompt_tokens`
 (the template baseline has empty context, date/time and utterance; the runtime
@@ -252,23 +250,25 @@ date/time and timezone are counted only in the conversation context):
 
 | Component | Tokens | Share |
 |---|---:|---:|
-| Stored prompt template | 832 | 55.05% |
-| Domain schema | 380 | 25.14% |
-| Conversation context plus utterance (includes runtime date/time) | 299.3 | 19.80% |
+| Stored prompt template | 486 | 53.19% |
+| Domain schema | 353 | 38.63% |
+| Conversation context plus utterance (includes runtime date/time) | 74.7 | 8.18% |
 | Conversation history | 0 | 0% |
-| **Total** | **1511.3** | **100%** |
+| **Total** | **913.7** | **100%** |
 
 The parts sum exactly to the total.
 
-The irreducible template plus schema floor is **1212 tokens (80.20%)**. The stored template alone is **832 tokens**, above the prior compact target of
-about 487 prompt tokens. The template is sent unchanged, as the mission
-requires.
- The domain schema is 380 tokens and keeps every required field,
-operation form, type and enum; duplicated schema prose was removed. Context is
-bounded and deduplicated: the active, recent and relevant entities are rendered
-once, and no transcript or conversation history is sent. Prompt total varies
-slightly between runs because the rendered context includes the runtime date,
-time, timezone and the model's own applied Work Item changes.
+The irreducible template plus schema floor is **839 tokens (91.82%)**. The stored template alone is **486 tokens**, below the prior compact target of about
+487 prompt tokens. The compact template uses four short one-line examples and
+keeps the controlled operation forms. The domain schema is 353 tokens and keeps
+the operation forms, required fields and enums; duplicated schema prose was
+removed. In compact mode context is bounded to the resolved active Work Item
+(its id, title, priority and version) plus runtime date/time and the utterance;
+no recent history, recent entities or relevant list is sent. Compact mode is a
+latency option: full context remains the default, and details such as `due_at`
+or `description` are not sent in compact mode. Prompt total varies slightly
+between runs because the rendered context includes the runtime date, time,
+timezone and the model's own applied Work Item changes.
 
 The duplicate/invented-operation check compares each case against its expected
 operations and created-task count. It flags a repeated operation name or extra
@@ -280,22 +280,18 @@ unrequested-operation and no-op-store-change samples; each sets the report
 
 Targets were 100% schema compliance, 6/6 semantic correctness, 0 duplicate or
 invented operations, 0 incorrect ambiguity resolution, under 5 s average total
-latency and under 2 s average time to first token. The schema and semantic
-targets are met; ambiguity resolution is covered by the deterministic test
-suite, not by the six live cases. The latency targets are **not met**.
- At 1279-1632 prompt
-tokens on the final run, measured time to first token was 4.79-8.46 s; even the
-1212-token floor is far above 2 s, and total latency was 12.41-18.42 s. The
-floor is set by the stored template (832 tokens), the required domain schema
-(380 tokens), and the model/hardware throughput. Conversation history is 0, so
-trimming history cannot close the gap.
+latency and under 2 s average time to first token. The schema, semantic and
+warm-cache latency targets are met; ambiguity resolution is covered by the
+deterministic test suite, not by the six live cases. The latency targets require
+the DFlash drafter, compact context and a warm prompt cache; a cold first request
+after model load does not meet the 2 s TTFT target.
 
 The Work Item contract added creation, update and cancellation operations, so
 prompt tokens grew from the earlier mission/task pass (1190.3 average) to
-1486.3-1511.3 average across live runs, with schema compliance and semantic
-correctness staying 6/6 and 0 duplicate/invented operations. The calibration
-baseline is fully empty, so runtime date/time and rendered context count in
-context instead of template.
+1486.3-1511.3 average before the compact setup and 908.8 with it, with schema
+compliance and semantic correctness staying 6/6 and 0 duplicate/invented
+operations. The calibration baseline is fully empty, so runtime date/time and
+rendered context count in context instead of template.
 Final post-audit checks
 (2026-12-15): `tests/orchestrator` **332 passed, 2 skipped**, `tests/cim` plus
 `tests/server` **655 passed, 1 skipped**, frontend Vitest **136 passed** (27

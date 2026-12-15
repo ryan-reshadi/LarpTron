@@ -253,11 +253,14 @@ integration if it was submitted, a revision if the change needs one.
   what each one would guarantee on this host.
 - The speech surface accepts transcripts; microphone capture is not part of this
   milestone. No TTS engine is bundled.
-- Local interpretation latency on this PC is about 16.9-21.8 s average for six
-  cases (8.2-9.6 s time to first token, ~1482-1486 prompt tokens); the
-  487-token / 5 s / 2 s targets are not met. The stored template alone is 832
-  tokens and the template plus schema floor is 1212 tokens. Schema and semantic
-  accuracy were 6/6 with 0 duplicate or invented operations.
+- Local interpretation passes the six-case live benchmark with the compact
+  setup: 6/6 schema, 6/6 semantic, 0 duplicate/invented, 486-token template,
+  839-token template plus schema floor, 913.7 average prompt tokens, 4.440 s
+  average total latency and 1.860 s average TTFT. This requires Magnitude's
+  DFlash drafter with context 8192, `ULTRON_LOCAL_COMPACT_CONTEXT=1` and a warm
+  prompt cache (the benchmark warms the provider before case 1). The first
+  request after a cold model load is slower; without the drafter generation is
+  about 10 tokens/s and the 5 s / 2 s targets are not met.
 - The web UI (served at `/` and `/ultron` by `orchestrator_app`) is local only
   and has no login. Do not bind the server to a public interface; see
   `docs/architecture/remote-access.md`. The old embedded `/ui` route returns 404.

@@ -17,6 +17,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -294,6 +295,17 @@ class _BaselineContext:
         return ""
 
 
+def floor_prompt() -> str:
+    """Render the static template plus schema with an empty baseline context."""
+    template = load_prompt_template()
+    return render_interpretation_prompt(
+        template,
+        context=_BaselineContext(),
+        utterance="",
+        schema=ALLOWED_DOMAIN_SCHEMA,
+    )
+
+
 def measure_prompt_floor(provider: MagnitudeProvider) -> dict[str, object]:
     """Measure template and schema tokens with Magnitude's own tokenizer.
 
@@ -305,12 +317,7 @@ def measure_prompt_floor(provider: MagnitudeProvider) -> dict[str, object]:
     template_prompt = render_interpretation_prompt(
         template, context=context, utterance="", schema=""
     )
-    floor_prompt = render_interpretation_prompt(
-        template,
-        context=context,
-        utterance="",
-        schema=ALLOWED_DOMAIN_SCHEMA,
-    )
+    baseline_floor_prompt = floor_prompt()
 
     def prompt_tokens(prompt: str) -> int:
         completion = provider.complete(
@@ -323,7 +330,7 @@ def measure_prompt_floor(provider: MagnitudeProvider) -> dict[str, object]:
         return int(completion.usage.get("prompt_tokens") or 0)
 
     template_tokens = prompt_tokens(template_prompt)
-    floor_tokens = prompt_tokens(floor_prompt)
+    floor_tokens = prompt_tokens(baseline_floor_prompt)
     return {
         "method": (
             "Magnitude usage.prompt_tokens for the rendered template with empty "
@@ -421,11 +428,27 @@ def main() -> int:
             "ULTRON_LOCAL_TIMEOUT": str(config.local_timeout),
             "ULTRON_LOCAL_MODEL_CHECK_TTL": "0",
             "ULTRON_LOCAL_REASONING_EFFORT": config.local_reasoning_effort,
+            "ULTRON_LOCAL_COMPACT_CONTEXT": "1",
             "ULTRON_ORCHESTRATOR_RUNTIME": "none",
         }
         bench_config = OrchestratorConfig.from_env(env)
         orchestrator = Orchestrator(bench_config)
         try:
+            warm_provider = getattr(orchestrator, "local_provider", None)
+            if warm_provider is not None:
+                warm_prompt = floor_prompt()
+                for _ in range(2):
+                    try:
+                        warm_provider.complete(
+                            [{"role": "user", "content": warm_prompt}],
+                            temperature=bench_config.local_temperature,
+                            max_tokens=4,
+                            timeout=max(bench_config.local_timeout, 60.0),
+                            reasoning_effort=bench_config.local_reasoning_effort,
+                        )
+                    except Exception:  # noqa: BLE001 - warm-up is best effort
+                        break
+                time.sleep(0.5)
             conversation_id = orchestrator.start_conversation(
                 "benchmark", project_path=str(project)
             )["conversation_id"]

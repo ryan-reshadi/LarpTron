@@ -24,28 +24,29 @@ MAX_ANSWER_CHARS = 2000
 MAX_OPERATION_KEYS = 8
 
 ALLOWED_DOMAIN_SCHEMA = """\
-Output one JSON object. Top-level keys: intent, operations, answer, \
+Output one JSON object with exactly these keys: intent, operations, answer, \
 clarification_required, clarification_question.
 intent: create_work_item|update_work_item|cancel_work_item|mixed|answer|clarify.
-operations: 0-10 objects; [] for answer or clarify; mixed requires >=2 distinct \
-operations and no answer.
-answer: plain-text answer string for intent answer (1-3 short sentences); null \
-for every other intent.
-clarification_required: bool. clarification_question: string iff true, else null.
-Copy exact ids/versions from context; work item ids start work-.
-create_work_item: {"operation":"create_work_item","work_item":{title*, \
-runnable*, description?, due_at?, timezone?, priority?, acceptance_criteria?, \
-dependencies?, risk?, permissions?, project_path?}}
-update_work_item: {"operation":"update_work_item","target_work_item_id",\
-"expected_version","changes"}; changes: title, description, runnable, due_at, \
-timezone, priority, state, acceptance_criteria, dependencies, project_path. \
-Clear an optional field with "" or []; omit unchanged fields.
-cancel_work_item: {"operation":"cancel_work_item","target_work_item_id","reason"}
-Types: strings unless shown; runnable bool is required on create; due_at \
-ISO-8601 with UTC offset; timezone IANA; priority 0-100 (low=30, medium=60, \
-high=90); state open|in_progress|blocked|done|cancelled; risk low|medium|high; \
-acceptance_criteria/permissions [string]; dependencies [work item ids this item \
-waits for]; expected_version int.
+operations: [] for answer/clarify; else 1-10 distinct objects; mixed needs \
+>=2 and answer null.
+answer: ONE short plain sentence ONLY for intent answer; MUST be null for \
+every other intent.
+clarification_required: bool; clarification_question: short string if true, \
+else null.
+create_work_item: {"operation":"create_work_item","work_item":{"title":str,\
+"runnable":bool,...optional}}
+update_work_item: {"operation":"update_work_item","target_work_item_id":str,\
+"expected_version":int,"changes":{fields to change}}
+cancel_work_item: {"operation":"cancel_work_item","target_work_item_id":str,\
+"reason":str?}
+Optional work_item fields: description,due_at,timezone,priority,\
+acceptance_criteria,dependencies,risk,permissions,project_path; update \
+changes also allow title,runnable,state. Clear optional fields with "" or []; omit \
+unchanged fields.
+Types: due_at ISO-8601 with offset; timezone IANA; priority 0-100 \
+(low=30, medium=60, high=90); state open|in_progress|blocked|done|cancelled; \
+risk low|medium|high; lists [str]; expected_version int. Copy exact \
+ids/versions; ids start work-.
 """
 
 INTENTS = frozenset(

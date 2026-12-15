@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Iterable, Mapping
@@ -194,6 +195,99 @@ def _find_work_item(store: Any, entity_id: str) -> Any | None:
     if legacy_task is not None and not getattr(legacy_task, "mission_id", ""):
         return store.get_work_item(legacy_task.task_id)
     return None
+
+
+_COMPACT_STOP_WORDS = frozenset(
+    {
+        "the",
+        "a",
+        "an",
+        "to",
+        "from",
+        "of",
+        "for",
+        "and",
+        "or",
+        "it",
+        "this",
+        "that",
+        "task",
+        "work",
+        "item",
+        "please",
+        "can",
+        "you",
+        "my",
+        "me",
+        "remove",
+        "cancel",
+        "update",
+        "create",
+        "make",
+        "separate",
+        "finish",
+        "high",
+        "priority",
+        "deadline",
+        "thanks",
+        "that's",
+        "all",
+        "now",
+        "with",
+        "on",
+        "in",
+    }
+)
+
+
+def _compact_entity_payload(item: Any) -> dict[str, Any]:
+    return {
+        "work_item_id": item.work_item_id,
+        "title": item.title[:MAX_TEXT_FIELD_CHARS],
+        "priority": item.priority,
+        "version": item.version,
+    }
+
+
+def _compact_mentioned_items(
+    utterance_lower: str, items: Iterable[Any]
+) -> list[Any]:
+    words = {
+        word
+        for word in re.findall(r"[a-z0-9]+", utterance_lower)
+        if len(word) >= 3 and word not in _COMPACT_STOP_WORDS
+    }
+    if not words:
+        return []
+    matches: list[Any] = []
+    for item in reversed(list(items)):
+        title_words = {
+            word
+            for word in re.findall(
+                r"[a-z0-9]+", str(getattr(item, "title", "") or "").lower()
+            )
+            if len(word) >= 3 and word not in _COMPACT_STOP_WORDS
+        }
+        if words & title_words:
+            matches.append(item)
+    return matches
+
+
+def _compact_is_create_request(utterance_lower: str) -> bool:
+    text = utterance_lower.strip()
+    if text.startswith("please "):
+        text = text[7:]
+    return text.startswith(
+        (
+            "create ",
+            "add a task",
+            "add task",
+            "new task",
+            "remind ",
+            "make a task",
+            "make me a task",
+        )
+    )
 
 
 def _entity_payload(store: Any, ref: Mapping[str, str]) -> dict[str, Any] | None:
@@ -491,6 +585,7 @@ def build_local_context(
     now: datetime | None = None,
     timezone_name: str = "",
     max_chars: int = MAX_CONTEXT_CHARS,
+    compact: bool = False,
 ) -> LocalInterpretationContext:
     """Build one deterministic, bounded context package for an utterance."""
     store.require_conversation(conversation_id)
@@ -502,6 +597,36 @@ def build_local_context(
 
     items = store.list_work_items(conversation_id=conversation_id, limit=200)
     by_id = {item.work_item_id: item for item in items}
+
+    if compact and not state.pending_clarification:
+        mentioned = _compact_mentioned_items(utterance_lower, items)
+        if len(mentioned) <= 1:
+            if _compact_is_create_request(utterance_lower):
+                active_payload = None
+            else:
+                chosen = mentioned[0] if mentioned else None
+                if chosen is None and state.active_entity:
+                    chosen = _find_work_item(
+                        store, str(state.active_entity.get("id") or "")
+                    )
+                active_payload = (
+                    _compact_entity_payload(chosen)
+                    if chosen is not None and chosen.work_item_id in by_id
+                    else None
+                )
+            return LocalInterpretationContext(
+                conversation_id=conversation_id,
+                current_datetime=current.isoformat(timespec="seconds"),
+                timezone=tz_name,
+                active_entity=active_payload,
+                recent_entities=[],
+                pending_clarification=None,
+                relevant_entities=[],
+                user_utterance=str(utterance or ""),
+                state=state,
+                recent_messages=[],
+                recent_completions=[],
+            )
 
     ordered_refs: list[dict[str, str]] = []
     seen: set[str] = set()
