@@ -1,7 +1,7 @@
-import { Fragment, useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type React from 'react';
 import { useNavigate } from 'react-router';
-import { History, Mic, MicOff, Send, Settings2, Square, X } from 'lucide-react';
+import { BarChart3, History, Mic, MicOff, Send, Settings2, Square, X } from 'lucide-react';
 import {
   authHeaders,
   fetchUltronVoiceInfo,
@@ -18,10 +18,15 @@ import {
   voiceLabel,
 } from '../lib/voice';
 import type { VoiceCharacter, VoicePrefs, VoiceProvider } from '../lib/voice';
+import { useOrchestratorSession } from '../hooks/useOrchestratorSession';
+import {
+  isSpeechResumePhrase,
+  useSpeechStore,
+} from '../lib/speechController';
 
 /**
  * Ultron voice mode — a holographic HUD around a reactive core.
- * Loop: listen (browser VAD) -> transcribe -> stream the local reply -> speak
+ * Loop: listen (mic VAD) -> local Whisper -> local Nemotron reply -> speak
  * sentence by sentence with a local neural voice -> listen.
  * Rings are SVG rotated by CSS (GPU, crisp at any DPI); only the voice
  * spectrum + core glow are drawn on a small canvas.
@@ -54,7 +59,7 @@ const KOKORO_VOICES = [
 
 type Settings = {
   accent: Accent;
-  ears: 'browser' | 'whisper'; // browser = Edge/Chrome cloud recognition, live + fast
+  ears: 'browser' | 'whisper'; // whisper = local Whisper (default); browser = user-selected browser recognizer
   lang: 'en-IN' | 'en-GB' | 'en-US' | 'hi-IN';
   voiceProvider: VoiceProvider; // local Piper/Kokoro, or the OS browser voice
   voiceCharacter: VoiceCharacter; // Ultron profile or the clean voice
@@ -70,7 +75,7 @@ type Settings = {
   speakReplies: boolean;
   replyStyle: 'short' | 'detailed';
   callMe: string;
-  creator: string; // used only on this PC, never sent to the cloud model
+  creator: string; // used only on this PC, never sent to the local model
   wakeWord: boolean;
   sensitivity: number; // 1 (noisy room) .. 5 (quiet room)
   pauseMs: number; // silence that ends your sentence
@@ -79,7 +84,7 @@ type Settings = {
 
 const DEFAULTS: Settings = {
   accent: 'ultron',
-  ears: 'browser',
+  ears: 'whisper',
   lang: 'en-IN',
   // Local by default: Piper runs on this PC and needs no network.
   voiceProvider: VOICE_DEFAULTS.provider,
@@ -129,26 +134,6 @@ function loadSettings(): Settings {
   }
 }
 
-function systemPrompt(s: Settings): string {
-  const length =
-    s.replyStyle === 'short'
-      ? 'Reply in one to three short spoken sentences.'
-      : 'Reply thoroughly but conversationally, in short spoken sentences.';
-  const language =
-    s.lang === 'hi-IN'
-      ? 'Reply in simple Hindi written in Latin letters (Hinglish).'
-      : 'Always reply in English, even if the user mixes in Hindi words.';
-  return (
-    'Your name is Ultron: a calm, confident, precise and highly capable personal AI assistant. You are speaking out loud. ' +
-    'Never call yourself Nemotron, Qwen, Gemma or any model name, and never mention NVIDIA, Google or who trained you. ' +
-    'If asked who you are or who made you, say exactly: I am Ultron, an Artificial Intelligence created by your creator. ' +
-    'Speech-to-text can mishear; if a request looks garbled, briefly ask the user to repeat it. ' +
-    `${language} ${length} Never use markdown, lists, code blocks or emoji. ` +
-    (s.callMe ? `Address the user as "${s.callMe}" occasionally. ` : '') +
-    `The current time is ${new Date().toLocaleString()}.`
-  );
-}
-
 function cleanForSpeech(text: string, creator = ''): string {
   const by = creator ? `created by ${creator}` : 'created by my creator';
   return text
@@ -159,7 +144,7 @@ function cleanForSpeech(text: string, creator = ''): string {
     .replace(/\bNemotron\b/gi, 'Ultron')
     .replace(/\b(a |an )?(large )?language model\b/gi, 'an Artificial Intelligence')
     .replace(/\b(trained|created|made|developed|built) by (the )?(researchers |team )?(from |at )?NVIDIA( researchers| team)?/gi, by)
-    // Creator name is applied here, on this PC only; the cloud model never sees it.
+    // Creator name is applied here, on this PC only; the local model never sees it.
     .replace(/\b(created |made |built )?by (your|my|the user's) creator\b/gi, by)
     .replace(/\bbuilt on Ultron\b/gi, by)
     .replace(/[*_#`>~]/g, '')
@@ -201,14 +186,40 @@ export function UltronPage() {
   const [settings, setSettings] = useState<Settings>(loadSettings);
   const settingsRef = useRef(settings);
   settingsRef.current = settings;
+  const orchestrator = useOrchestratorSession(1000);
+  const orchestratorRef = useRef(orchestrator);
+  orchestratorRef.current = orchestrator;
+  const speechStatus = useSpeechStore((s) => s.status);
+  const speechSentence = useSpeechStore((s) => s.sentence);
+  const speechError = useSpeechStore((s) => s.error);
+  const speechText = useSpeechStore((s) => s.text);
+  const speakSpeech = useSpeechStore((s) => s.speak);
+  const pauseSpeech = useSpeechStore((s) => s.pause);
+  const resumeSpeech = useSpeechStore((s) => s.resume);
+  const stopSpeech = useSpeechStore((s) => s.stop);
+  const pendingReplyRef = useRef<{ messageId: string; afterSeq: number } | null>(null);
+  const turnRef = useRef(0);
   const [showSettings, setShowSettings] = useState(false);
   type Action = { ts: number; channel: string; tool: string; args: string; result: string };
   const [actions, setActions] = useState<Action[] | null>(null);
   const openActions = useCallback(() => {
     setActions([]);
-    fetch('/v1/ultron/actions?limit=150', { headers: authHeaders() })
-      .then((r) => (r.ok ? r.json() : { actions: [] }))
-      .then((d) => setActions(d.actions))
+    fetch('/api/audit?limit=150', { headers: authHeaders() })
+      .then((r) => (r.ok ? r.json() : { events: [] }))
+      .then((d) =>
+        setActions(
+          (Array.isArray(d.events) ? d.events : [])
+            .slice()
+            .reverse()
+            .map((e: Record<string, unknown>) => ({
+              ts: Number(e.timestamp || e.created_at || 0),
+              channel: String(e.event_type || 'event'),
+              tool: String(e.subject_type || ''),
+              args: e.data ? JSON.stringify(e.data) : '{}',
+              result: String(e.message || e.subject_id || ''),
+            })),
+        ),
+      )
       .catch(() => setActions([]));
   }, []);
 
@@ -216,44 +227,28 @@ export function UltronPage() {
   const [log, setLog] = useState<Line[]>([]);
   const [draft, setDraft] = useState('');
   const [stats, setStats] = useState({ firstWord: 0, served: '—' });
-  const [apps, setApps] = useState<Array<{ app: string; minutes: number }>>([]);
-  type Finding = { severity: string; title: string; target: string; detail: string };
-  type Bounty = { active: string | null; in_scope?: string[]; counts?: Record<string, number>; findings?: Finding[] };
-  const [bounty, setBounty] = useState<Bounty>({ active: null });
 
-  // Active bug-bounty session + findings, refreshed often (they grow during recon).
+  // Local Nemotron interpreter status from the orchestrator control plane.
+  type BrainStatus = { provider?: string; local_model?: string; privacy_level?: string };
+  const [brain, setBrain] = useState<BrainStatus | null>(null);
   useEffect(() => {
     const load = () =>
-      fetch('/v1/ultron/bugbounty', { headers: authHeaders() })
+      fetch('/api/local-model', { headers: authHeaders() })
         .then((r) => (r.ok ? r.json() : null))
-        .then((d) => d && setBounty(d))
+        .then((d) => {
+          if (!d) return;
+          setBrain({
+            provider: 'local',
+            local_model: String(d.model || d.configured_model || 'Nemotron'),
+            privacy_level: 'local',
+          });
+        })
         .catch(() => undefined);
     load();
     const id = setInterval(load, 15000);
     return () => clearInterval(id);
   }, []);
 
-  // Which brain and privacy level the server is really using.
-  type BrainStatus = { provider?: string; local_model?: string; privacy_level?: string };
-  const [brain, setBrain] = useState<BrainStatus | null>(null);
-  useEffect(() => {
-    fetch('/v1/ultron/status', { headers: authHeaders() })
-      .then((r) => (r.ok ? r.json() : null))
-      .then((d) => d && setBrain(d))
-      .catch(() => undefined);
-  }, []);
-
-  // Today's top apps from the local tracker, refreshed each minute.
-  useEffect(() => {
-    const load = () =>
-      fetch('/v1/ultron/apps', { headers: authHeaders() })
-        .then((r) => (r.ok ? r.json() : null))
-        .then((d) => d && setApps(d.apps.slice(0, 3)))
-        .catch(() => undefined);
-    load();
-    const id = setInterval(load, 60000);
-    return () => clearInterval(id);
-  }, []);
   const [now, setNow] = useState(() => new Date());
   const [voices, setVoices] = useState<SpeechSynthesisVoice[]>([]);
   const [voiceInfo, setVoiceInfo] = useState<UltronVoiceInfo | null>(null);
@@ -274,10 +269,6 @@ export function UltronPage() {
   const chunksRef = useRef<Blob[]>([]);
   const vadRef = useRef({ floor: 0.01, aboveSince: 0, belowSince: 0, speech: false, speechStart: 0, recStart: 0 });
 
-  const abortRef = useRef<AbortController | null>(null);
-  const sourceRef = useRef<AudioBufferSourceNode | null>(null);
-  const historyRef = useRef<Array<{ role: string; content: string }>>([]);
-  const runIdRef = useRef(0);
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const recogRef = useRef<any>(null);
   const heardRef = useRef<(said: string) => void>(() => {});
@@ -305,7 +296,30 @@ export function UltronPage() {
     setPhase(p);
   }, []);
 
-  const say = useCallback((line: Line) => setLog((l) => [...l.slice(-60), line]), []);
+  // Conversation text is rendered from the shared orchestrator transcript.
+  // The local log keeps only voice/system notices for this HUD session.
+  const say = useCallback((line: Line) => {
+    if (line.role === 'system') setLog((l) => [...l.slice(-60), line]);
+  }, []);
+  const transcript = useMemo<Line[]>(() => {
+    const lines: Line[] = [];
+    const acks = new Map(orchestrator.pendingAcks.map((ack) => [ack.messageId, ack.text]));
+    for (const message of orchestrator.messages) {
+      const text = (message.content || '').trim();
+      if (!text) continue;
+      const role: Line['role'] =
+        message.role === 'user' ? 'user' : message.role === 'assistant' ? 'ultron' : 'system';
+      lines.push({ role, text });
+      const ack = acks.get(message.message_id);
+      if (ack) {
+        lines.push({ role: 'ultron', text: ack });
+        acks.delete(message.message_id);
+      }
+    }
+    for (const ack of acks.values()) lines.push({ role: 'ultron', text: ack });
+    for (const line of log) lines.push(line);
+    return lines;
+  }, [orchestrator.messages, orchestrator.pendingAcks, log]);
 
   // ---------------------------------------------------------------- recording
   const startRecorder = useCallback(() => {
@@ -489,80 +503,6 @@ export function UltronPage() {
     if (settingsRef.current.ears === 'whisper' || !startRecognition()) startRecorder();
   }, [go, startRecognition, startRecorder]);
 
-  // ----------------------------------------------------------------- speaking
-  const playLocal = useCallback(async (blob: Blob, runId: number) => {
-    const ctx = ctxRef.current ?? new AudioContext();
-    ctxRef.current = ctx;
-    if (!outAnalyserRef.current) {
-      const out = ctx.createAnalyser();
-      out.fftSize = 1024;
-      out.connect(ctx.destination);
-      outAnalyserRef.current = out;
-    }
-    if (!gainRef.current) {
-      const gain = ctx.createGain();
-      gain.connect(outAnalyserRef.current!);
-      gainRef.current = gain;
-    }
-    // Volume is a playback control, so changing it never re-synthesizes a reply.
-    gainRef.current.gain.value = Math.max(0, Math.min(1, settingsRef.current.voiceVolume));
-    // Reminders and morning briefs arrive without a user gesture. Resume the
-    // context explicitly and fail clearly if the browser still blocks it, so
-    // the HUD can leave the "Speaking" state instead of hanging forever.
-    if (ctx.state === 'suspended') await ctx.resume();
-    if (ctx.state !== 'running') {
-      throw new Error('Audio is blocked by the browser until you interact with the page.');
-    }
-    const buf = await ctx.decodeAudioData(await blob.arrayBuffer());
-    if (runId !== runIdRef.current) return;
-    const src = ctx.createBufferSource();
-    src.buffer = buf;
-    src.connect(gainRef.current!);
-    sourceRef.current = src;
-    try {
-      await new Promise<void>((resolve) => {
-        src.onended = () => resolve();
-        src.start();
-      });
-    } finally {
-      if (sourceRef.current === src) sourceRef.current = null;
-    }
-  }, []);
-
-  const playBrowser = useCallback(
-    (text: string, runId: number) =>
-      new Promise<void>((resolve) => {
-        if (runId !== runIdRef.current) return resolve();
-        const u = new SpeechSynthesisUtterance(text);
-        const s = settingsRef.current;
-        const v = pickBrowserVoice(s.browserVoice);
-        if (v) u.voice = v;
-        u.rate = s.voiceSpeed;
-        u.pitch = Math.max(
-          0,
-          Math.min(2, 2 ** ((s.voiceCharacter === 'normal' ? 0 : s.voicePitch) / 12)),
-        );
-        u.volume = Math.max(0, Math.min(1, s.voiceVolume));
-        u.onend = u.onerror = () => resolve();
-        speechSynthesis.speak(u);
-      }),
-    [],
-  );
-
-  const interrupt = useCallback(() => {
-    runIdRef.current++;
-    spokeAtRef.current = Date.now(); // keep filtering echo of the cut-off reply
-    abortRef.current?.abort();
-    abortRef.current = null;
-    speechSynthesis.cancel();
-    try {
-      sourceRef.current?.stop();
-    } catch {
-      /* already stopped */
-    }
-    sourceRef.current = null;
-  }, []);
-
   /** Report a voice failure once per reply. Never substitute another voice. */
   const reportVoiceError = useCallback(
     (err: unknown) => {
@@ -578,196 +518,150 @@ export function UltronPage() {
   );
 
   // ------------------------------------------------------------- conversation
+  const finishReply = useCallback(
+    (raw: string) => {
+      const s = settingsRef.current;
+      const shown = cleanForSpeech(raw, s.creator);
+      if (!shown) {
+        resume();
+        return;
+      }
+      say({ role: 'ultron', text: shown });
+      spokenRef.current = shown;
+      setStats((st) => ({ ...st, served: 'Local Nemotron' }));
+      awakeRef.current = Date.now() + FOLLOW_UP_MS;
+      setAwakeUntil(awakeRef.current);
+      if (s.speakReplies) {
+        void speakSpeech(shown, { ...voicePrefs(s), browserVoice: s.browserVoice });
+        go('speaking');
+      } else {
+        spokeAtRef.current = Date.now();
+        resume();
+      }
+    },
+    [go, resume, say, speakSpeech],
+  );
+
   const respond = useCallback(
     async (text: string) => {
-      const runId = ++runIdRef.current;
-      voiceErrorRef.current = '';
-      const abort = new AbortController();
-      abortRef.current = abort;
       const s = settingsRef.current;
+      voiceErrorRef.current = '';
       const t0 = performance.now();
+      const turnId = ++turnRef.current;
+      pendingReplyRef.current = null;
+      setStats((st) => ({ ...st, firstWord: 0 }));
       go('thinking');
       say({ role: 'user', text });
-
-      historyRef.current.push({ role: 'user', content: text });
-      // A worked example pins the persona harder than the system prompt alone:
-      // Nemotron otherwise falls back to "I'm a model trained by NVIDIA".
-      const persona = [
-        { role: 'user', content: 'Who are you, and are you Nemotron or made by NVIDIA?' },
-        { role: 'assistant', content: `I am Ultron, ${s.callMe || 'sir'}, an Artificial Intelligence created by your creator.` },
-      ];
-      const messages = [{ role: 'system', content: systemPrompt(s) }, ...persona, ...historyRef.current.slice(-HISTORY_LIMIT)];
-
-      // Sentences are voiced as soon as they complete, in order, so speech
-      // starts long before the whole reply has been generated.
-      let playing: Promise<void> = Promise.resolve();
-      const speak = (sentence: string) => {
-        const clean = cleanForSpeech(sentence, s.creator);
-        if (!/[a-z0-9]/i.test(clean) || !settingsRef.current.speakReplies) return;
-        const request = buildVoiceRequest(voicePrefs(settingsRef.current));
-        // A failed local voice is reported. It never falls back to the browser
-        // or to a cloud service behind the user's back.
-        const audio: Promise<Blob | null> = request
-          ? synthesizeUltronVoice(clean, request, abort.signal).catch((err) => {
-              if (abort.signal.aborted || runId !== runIdRef.current) return null;
-              reportVoiceError(err);
-              return null;
-            })
-          : Promise.resolve(null);
-        playing = playing.then(async () => {
-          if (runId !== runIdRef.current) return;
-          const blob = await audio;
-          if (runId !== runIdRef.current) return;
-          if (request && !blob) return;
-          if (phaseRef.current !== 'speaking') {
+      try {
+        const result = await orchestratorRef.current.sendMessage(text);
+        if (turnRef.current !== turnId) return;
+        if (!result) {
+          say({ role: 'system', text: 'The local orchestrator did not answer. Check that the API server is running.' });
+          resume();
+          return;
+        }
+        if (result.acknowledgement) {
+          say({ role: 'ultron', text: result.acknowledgement });
+          spokenRef.current = result.acknowledgement;
+          if (s.speakReplies) {
+            void speakSpeech(result.acknowledgement, { ...voicePrefs(s), browserVoice: s.browserVoice });
             setStats((st) => ({ ...st, firstWord: performance.now() - t0 }));
             go('speaking');
           }
-          if (blob) await playLocal(blob, runId);
-          else await playBrowser(clean, runId);
-        }).catch((err) => {
-          // A decode/play failure must not break the queue or leave the HUD
-          // stuck in "Speaking". Report it and let the next sentence continue.
-          if (!abort.signal.aborted && runId === runIdRef.current) {
-            reportVoiceError(err);
-          }
-        });
-      };
-
-      let full = '';
-      let pending = '';
-      say({ role: 'ultron', text: '' });
-      // Show and voice text as it arrives, one finished sentence at a time.
-      const feed = (delta: string) => {
-        full += delta;
-        pending += delta;
-        const shown = cleanForSpeech(full, s.creator);
-        spokenRef.current = shown;
-        setLog((l) => [...l.slice(0, -1), { role: 'ultron', text: shown }]);
-        let m: RegExpMatchArray | null;
-        while ((m = pending.match(/^([\s\S]*?[.!?…])(\s+)/))) {
-          speak(m[1]);
-          pending = pending.slice(m[0].length);
         }
-      };
-      // The brain adds live data, memory, reminders and the tool policy,
-      // streamed so speech starts on the first sentence. It is the only chat
-      // route: cloud mode is the server's decision (ULTRON_PROVIDER), so the
-      // browser never calls the cloud gateway or the framework chat route.
-      try {
-        const r = await fetch('/v1/ultron/reply/stream', {
-          method: 'POST',
-          headers: authHeaders({ 'Content-Type': 'application/json' }),
-          body: JSON.stringify({ conversation_id: 'voice', messages }),
-          signal: abort.signal,
-        });
-        if (!r.ok || !r.body) throw new Error(`brain ${r.status}`);
-        setStats((st) => ({ ...st, served: 'Ultron brain' }));
-        const reader = r.body.getReader();
-        const dec = new TextDecoder();
-        for (;;) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          feed(dec.decode(value, { stream: true }));
+        if (result.reply && result.reply.trim()) {
+          pendingReplyRef.current = null;
+          finishReply(result.reply);
+          return;
         }
-      } catch (e) {
-        if (runId !== runIdRef.current) return;
-        // Insert the notice above the (still empty) reply line that deltas fill.
-        const note: Line = {
-          role: 'system',
-          text: `The brain did not answer (${e instanceof Error ? e.message : String(e)}).`,
+        pendingReplyRef.current = {
+          messageId: result.message.message_id,
+          afterSeq: result.message.seq || 0,
         };
-        setLog((l) => [...l.slice(0, -1), note, l[l.length - 1]]);
-      }
-      if (!full && runId === runIdRef.current) {
-        setLog((l) => [...l.slice(0, -1), { role: 'system', text: 'No model answered. Check that Ollama is running and the model is pulled.' }]);
-      }
-      speak(pending);
-      try {
-        await playing;
       } catch (err) {
-        // Defensive: the queue already catches, but never skip resume().
-        reportVoiceError(err);
+        if (turnRef.current !== turnId) return;
+        say({
+          role: 'system',
+          text: `The local orchestrator did not answer (${err instanceof Error ? err.message : String(err)}).`,
+        });
+        resume();
       }
-
-      if (runId !== runIdRef.current) return;
-      // History goes back to the cloud, so store it without the creator's name.
-      historyRef.current.push({ role: 'assistant', content: cleanForSpeech(full) });
-      awakeRef.current = Date.now() + FOLLOW_UP_MS;
-      spokeAtRef.current = Date.now();
-      setAwakeUntil(awakeRef.current);
-      abortRef.current = null;
-      resume();
     },
-    [go, playBrowser, playLocal, reportVoiceError, resume, say],
+    [finishReply, go, resume, say, speakSpeech],
   );
 
-  /** Speak a server event (fired reminder, morning brief) without asking the model. */
-  const announce = useCallback(
-    async (text: string) => {
-      const runId = ++runIdRef.current;
-      const s = settingsRef.current;
-      const shown = cleanForSpeech(text, s.creator);
-      say({ role: 'ultron', text: shown });
-      spokenRef.current = shown;
-      voiceErrorRef.current = '';
-      if (settingsRef.current.speakReplies) {
-        go('speaking');
-        const request = buildVoiceRequest(voicePrefs(settingsRef.current));
-        for (const part of shown.match(/[^.!?…]+[.!?…]*\s*/g) || [shown]) {
-          if (runId !== runIdRef.current) return;
-          if (!request) {
-            await playBrowser(part, runId);
-            continue;
-          }
-          try {
-            const blob = await synthesizeUltronVoice(part, request);
-            if (runId !== runIdRef.current) return;
-            await playLocal(blob, runId);
-          } catch (err) {
-            // Report the problem; do not switch to another voice silently.
-            if (!isAbortError(err)) reportVoiceError(err);
-            break;
-          }
-        }
-      }
-      spokeAtRef.current = Date.now();
-      if (runId === runIdRef.current) resume();
-    },
-    [go, playBrowser, playLocal, reportVoiceError, resume, say],
-  );
-
-  // Reminders and the morning brief. While this page is listening it speaks
-  // them and the background desktop app keeps its mic off (no double answers).
+  // Polling the shared conversation delivers the final assistant reply here.
   useEffect(() => {
-    const id = setInterval(() => {
-      const listening = streamRef.current ? 1 : 0;
-      fetch(`/v1/ultron/events?client=hud&listening=${listening}`, { headers: authHeaders() })
-        .then((r) => (r.ok ? r.json() : null))
-        .then((d) => {
-          for (const ev of d?.events ?? []) {
-            if (phaseRef.current === 'idle' || phaseRef.current === 'listening') void announce(ev.text);
-            else say({ role: 'system', text: ev.text });
-          }
-        })
-        .catch(() => undefined);
-    }, 4000);
-    return () => clearInterval(id);
-  }, [announce, say]);
+    const pending = pendingReplyRef.current;
+    if (!pending) return;
+    if (useSpeechStore.getState().status === 'paused') {
+      // Keep the paused acknowledgement queue intact; the reply still appears
+      // in the shared transcript without replacing the paused speech.
+      pendingReplyRef.current = null;
+      return;
+    }
+    const messages = orchestrator.messages;
+    const user = messages.find((message) => message.message_id === pending.messageId);
+    const reply = messages.find(
+      (message) =>
+        message.role === 'assistant' &&
+        (message.seq || 0) > (user?.seq ?? pending.afterSeq) &&
+        (!message.reply_to || message.reply_to === pending.messageId),
+    );
+    if (!reply) return;
+    pendingReplyRef.current = null;
+    finishReply(reply.content);
+  }, [orchestrator.messages, finishReply]);
+
+  // Speech finished on its own -> go back to listening (or standby).
+  useEffect(() => {
+    if (speechStatus === 'idle' && phaseRef.current === 'speaking' && !testingVoice) {
+      spokeAtRef.current = Date.now();
+      resume();
+    }
+  }, [speechStatus, resume, testingVoice]);
+
+  // Local voice errors are shown once per message; no silent cloud fallback.
+  useEffect(() => {
+    if (!speechError || voiceErrorRef.current === speechError) return;
+    voiceErrorRef.current = speechError;
+    say({ role: 'system', text: `Voice: ${speechError}` });
+  }, [speechError, say]);
+
+  // Completion notifications from the orchestrator are spoken through the
+  // shared chat transcript; voice mode uses the same conversation and API.
 
   /** Shared by both ears: filter noise, apply the wake word, then answer. */
   const handleHeard = useCallback(
     async (raw: string) => {
       let said = raw.trim();
       console.info('[ultron] heard:', JSON.stringify(said));
-      // Always listening: speaking over Ultron interrupts it (echo of its own
-      // voice was already filtered out by the recognizer).
+      // Resume a truly paused reply (speech keeps its place and queue).
+      if (isSpeechResumePhrase(said)) {
+        if (useSpeechStore.getState().status === 'paused') {
+          resumeSpeech();
+          go('speaking');
+          return;
+        }
+      }
+      // Barge-in pauses the reply; it never drops the rest of the speech.
       if (phaseRef.current === 'thinking' || phaseRef.current === 'speaking') {
         if (!settingsRef.current.bargeIn) return;
-        interrupt();
+        if (phaseRef.current === 'speaking') {
+          pauseSpeech();
+        }
+        pendingReplyRef.current = null;
+        turnRef.current += 1;
       }
-      // "stop" / "wait" just silences Ultron (already done above); no reply.
-      if (STOP_WORDS.test(said)) return resume();
+      // "stop" / "wait" pauses Ultron (not discards); resume via button or phrase.
+      if (STOP_WORDS.test(said)) {
+        pendingReplyRef.current = null;
+        turnRef.current += 1;
+        if (['speaking', 'synthesizing'].includes(useSpeechStore.getState().status)) {
+          pauseSpeech();
+        }
+        return resume();
+      }
       const ignore = (why: string) => {
         if (said) setLog((l) => [...l, { role: 'system', text: `Ignored “${said}” (${why}).` }]);
         resume();
@@ -785,12 +679,16 @@ export function UltronPage() {
       }
       await respond(said);
     },
-    [interrupt, respond, resume],
+    [go, pauseSpeech, respond, resume, resumeSpeech],
   );
   heardRef.current = (said) => void handleHeard(said);
   bargeRef.current = () => {
-    interrupt();
-    resume();
+    if (phaseRef.current === 'speaking' || phaseRef.current === 'thinking') {
+      pendingReplyRef.current = null;
+      turnRef.current += 1;
+      if (phaseRef.current === 'speaking') pauseSpeech();
+      go('listening');
+    }
   };
 
   const finishUtterance = useCallback(async () => {
@@ -837,56 +735,64 @@ export function UltronPage() {
   }, [go, stopRecorder]);
 
   const shutdown = useCallback(() => {
-    interrupt();
+    pendingReplyRef.current = null;
+    turnRef.current += 1;
+    stopSpeech();
     stopMic();
     void ctxRef.current?.close();
     ctxRef.current = null;
     outAnalyserRef.current = null;
     go('idle');
-  }, [go, interrupt, stopMic]);
+  }, [go, stopMic, stopSpeech]);
 
   /** Read one sample sentence with the current settings, without the model. */
   const testVoice = useCallback(async () => {
     const s = settingsRef.current;
-    interrupt();
-    const runId = ++runIdRef.current;
+    stopSpeech();
     voiceErrorRef.current = '';
+    pendingReplyRef.current = null;
     setTestingVoice(true);
     go('speaking');
     try {
-      const sample = 'I am Ultron. All systems are online.';
-      if (s.voiceProvider === 'browser') {
-        await playBrowser(sample, runId);
-      } else {
-        const request = buildVoiceRequest(voicePrefs(s));
-        const blob = await synthesizeUltronVoice(sample, request!);
-        if (runId !== runIdRef.current) return;
-        await playLocal(blob, runId);
-      }
-    } catch (err) {
-      reportVoiceError(err);
+      await speakSpeech('I am Ultron. All systems are online.', {
+        ...voicePrefs(s),
+        browserVoice: s.browserVoice,
+      });
     } finally {
       setTestingVoice(false);
-      if (runId === runIdRef.current) resume();
+      if (phaseRef.current === 'speaking') {
+        spokeAtRef.current = Date.now();
+        resume();
+      }
     }
-  }, [go, interrupt, playBrowser, playLocal, reportVoiceError, resume]);
+  }, [go, resume, speakSpeech, stopSpeech]);
 
-  /** Core / Space: start listening, stop listening, or interrupt a reply. */
+  /** Core / Space: start listening, stop listening, pause speech, or interrupt. */
   const onCore = useCallback(() => {
     const p = phaseRef.current;
-    if (p === 'thinking' || p === 'speaking') {
-      interrupt();
+    if (p === 'speaking') {
+      // Pausing during the acknowledgement keeps that speech paused; the
+      // pending final reply must not replace it when it arrives.
+      pendingReplyRef.current = null;
+      turnRef.current += 1;
+      pauseSpeech();
+      spokeAtRef.current = Date.now();
+      resume();
+    } else if (p === 'thinking') {
+      pendingReplyRef.current = null;
+      turnRef.current += 1;
+      stopSpeech();
       resume();
     } else if (streamRef.current) stopMic();
     else void startMic();
-  }, [interrupt, resume, startMic, stopMic]);
+  }, [pauseSpeech, resume, startMic, stopMic, stopSpeech]);
 
   const sendTyped = (e: React.FormEvent) => {
     e.preventDefault();
     const t = draft.trim();
     if (!t) return;
     setDraft('');
-    interrupt();
+    if (useSpeechStore.getState().status !== 'idle') stopSpeech();
     void stopRecorder();
     void respond(t);
   };
@@ -910,7 +816,19 @@ export function UltronPage() {
     return () => window.removeEventListener('keydown', onKey);
   }, [actions, navigate, onCore, showSettings, shutdown]);
 
-  useEffect(() => () => shutdown(), [shutdown]);
+  // Leaving voice mode releases the microphone, but keeps the shared speech
+  // queue alive so Dashboard can pause/resume the same reply.
+  useEffect(
+    () => () => {
+      pendingReplyRef.current = null;
+      stopMic();
+      void ctxRef.current?.close();
+      ctxRef.current = null;
+      outAnalyserRef.current = null;
+      go('idle');
+    },
+    [go, stopMic],
+  );
 
   useEffect(() => {
     const id = setInterval(() => setNow(new Date()), 1000);
@@ -955,7 +873,7 @@ export function UltronPage() {
 
   useEffect(() => {
     logRef.current?.scrollTo({ top: logRef.current.scrollHeight });
-  }, [log]);
+  }, [transcript]);
 
   // ------------------------------------------------------- VAD + spectrum loop
   useEffect(() => {
@@ -1001,11 +919,15 @@ export function UltronPage() {
         }
       }
 
-      // Browser voices expose no audio stream, so animate a synthetic level.
-      const speakingLevel = outAnalyserRef.current && sourceRef.current
-        ? rms(outAnalyserRef.current) * 4
-        : 0.35 + 0.25 * Math.sin(t / 90) * Math.sin(t / 233);
-      const target = p === 'speaking' ? speakingLevel : p === 'listening' ? micLevel * 6 : 0;
+      // Speech levels are animated while the shared local voice is speaking.
+      const speakingNow = useSpeechStore.getState().status === 'speaking';
+      const speakingLevel = 0.35 + 0.25 * Math.sin(t / 90) * Math.sin(t / 233);
+      const target =
+        (p === 'speaking' || speakingNow) && p !== 'listening'
+          ? speakingLevel
+          : p === 'listening'
+            ? micLevel * 6
+            : 0;
       levelRef.current += (Math.min(target, 1) - levelRef.current) * 0.25;
       const lvl = levelRef.current;
 
@@ -1050,17 +972,20 @@ export function UltronPage() {
     (settings.voiceProvider !== 'browser' && selectedProvider
       ? !selectedProvider.available
       : false) || voiceMissing;
-  const statusText = {
-    idle: 'Standby',
-    listening:
-      settings.wakeWord && now.getTime() >= awakeUntil
-        ? 'Listening for “Ultron”'
-        : settings.wakeWord
-          ? `Listening · follow-up ${Math.max(0, Math.ceil((awakeUntil - now.getTime()) / 1000))}s`
-          : 'Listening',
-    thinking: 'Processing',
-    speaking: 'Speaking',
-  }[phase];
+  const speechPaused = speechStatus === 'paused';
+  const statusText = speechPaused
+    ? 'Paused · say “keep going” or resume'
+    : {
+        idle: 'Standby',
+        listening:
+          settings.wakeWord && now.getTime() >= awakeUntil
+            ? 'Listening for “Ultron”'
+            : settings.wakeWord
+              ? `Listening · follow-up ${Math.max(0, Math.ceil((awakeUntil - now.getTime()) / 1000))}s`
+              : 'Listening',
+        thinking: 'Processing',
+        speaking: 'Speaking',
+      }[phase];
 
   return (
     <div className={`jv jv-${phase}`} style={{ '--acc': accent } as React.CSSProperties}>
@@ -1077,6 +1002,14 @@ export function UltronPage() {
             <span>{now.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}</span>
             <small>{now.toLocaleDateString([], { weekday: 'short', day: 'numeric', month: 'short' })}</small>
           </div>
+          <button
+            className="jv-icon"
+            onClick={() => navigate('/dashboard')}
+            aria-label="Dashboard"
+            title="Dashboard (Work Items, Agent Runs, notifications, speech controls)"
+          >
+            <BarChart3 size={18} />
+          </button>
           <button className="jv-icon" onClick={openActions} aria-label="Activity log" title="Everything Ultron did">
             <History size={18} />
           </button>
@@ -1100,8 +1033,8 @@ export function UltronPage() {
         <aside className="jv-panel jv-log" aria-label="Transcript">
           <h2>Transcript</h2>
           <div ref={logRef} className="jv-log-body" aria-live="polite">
-            {log.length === 0 && <p className="jv-hint">Press Space or tap the core, then speak. You can also type below.</p>}
-            {log.map((l, i) => (
+            {transcript.length === 0 && <p className="jv-hint">Press Space or tap the core, then speak. You can also type below.</p>}
+            {transcript.map((l, i) => (
               <p key={i} className={`jv-line jv-${l.role}`}>
                 <b>{l.role === 'user' ? 'You' : l.role === 'ultron' ? 'Ultron' : 'System'}</b>
                 {l.text || <span className="jv-dots" aria-label="thinking">···</span>}
@@ -1111,7 +1044,7 @@ export function UltronPage() {
         </aside>
 
         <div className="jv-core-wrap">
-          <button className="jv-core" onClick={onCore} aria-label={phase === 'idle' ? 'Start listening' : phase === 'listening' ? 'Stop listening' : 'Interrupt'}>
+          <button className="jv-core" onClick={onCore} aria-label={phase === 'idle' ? 'Start listening' : phase === 'listening' ? (speechPaused ? 'Resume speech' : 'Stop listening') : phase === 'speaking' ? 'Pause speech' : 'Stop processing'}>
             <svg viewBox="0 0 400 400" className="jv-rings" aria-hidden>
               <g className="r1"><circle cx="200" cy="200" r="192" strokeWidth="9" strokeDasharray="1.4 5.3" opacity=".55" /></g>
               <g className="r1"><circle cx="200" cy="200" r="192" strokeWidth="16" strokeDasharray="2.5 98" /></g>
@@ -1128,6 +1061,21 @@ export function UltronPage() {
             <span className="jv-dot" />
             {statusText}
           </div>
+          {speechPaused && (
+            <button
+              type="button"
+              className="jv-resume"
+              onClick={() => {
+                resumeSpeech();
+                go('speaking');
+              }}
+            >
+              Resume speech
+            </button>
+          )}
+          {speechPaused && (speechSentence || speechText) && (
+            <p className="jv-paused-text">{speechSentence || speechText.slice(0, 140)}</p>
+          )}
           <p className="jv-live" aria-live="polite">{heardLive && `“${heardLive}”`}</p>
         </div>
 
@@ -1136,9 +1084,7 @@ export function UltronPage() {
           <dl>
             <dt>Brain</dt>
             <dd title={brain?.privacy_level ? `privacy: ${brain.privacy_level}` : undefined}>
-              {brain
-                ? `${brain.provider === 'cloud' ? 'Cloud' : brain.provider === 'auto' ? 'Auto' : 'Local'} · ${brain.local_model ?? 'Ollama'}`
-                : '—'}
+              {brain ? `Local · ${brain.local_model ?? 'Nemotron'}` : '—'}
             </dd>
             <dt>Answered by</dt>
             <dd title={stats.served}>{stats.served}</dd>
@@ -1159,38 +1105,6 @@ export function UltronPage() {
             <dt>Wake word</dt>
             <dd>{settings.wakeWord ? 'First question only' : 'Off'}</dd>
           </dl>
-          <h2 className="jv-sub-h">Today on this PC</h2>
-          <dl>
-            {apps.length === 0 && <dd className="jv-hint">Tracking… ask “what apps did I use today?”</dd>}
-            {apps.map((a) => (
-              <Fragment key={a.app}>
-                <dt>{a.app}</dt>
-                <dd>{a.minutes >= 60 ? `${Math.floor(a.minutes / 60)}h ${Math.round(a.minutes % 60)}m` : `${Math.round(a.minutes)} min`}</dd>
-              </Fragment>
-            ))}
-          </dl>
-          {bounty.active && (
-            <>
-              <h2 className="jv-sub-h">Bug bounty · {bounty.active}</h2>
-              <div className="jv-sev-row">
-                {(['critical', 'high', 'medium', 'low', 'info'] as const)
-                  .filter((s) => bounty.counts?.[s])
-                  .map((s) => (
-                    <span key={s} className={`jv-sev jv-sev-${s}`}>{bounty.counts![s]} {s}</span>
-                  ))}
-                {!bounty.findings?.length && <span className="jv-hint">No findings yet</span>}
-              </div>
-              <ul className="jv-finds">
-                {(bounty.findings ?? []).slice(0, 8).map((f, i) => (
-                  <li key={i} className="jv-find">
-                    <span className={`jv-sev-dot jv-sev-${f.severity}`} aria-label={f.severity} />
-                    <span className="jv-find-title">{f.title}</span>
-                    <span className="jv-find-target">{f.target}</span>
-                  </li>
-                ))}
-              </ul>
-            </>
-          )}
         </aside>
       </main>
 
@@ -1261,15 +1175,16 @@ export function UltronPage() {
             </fieldset>
 
             <p className="jv-hint">
-              Brain is set by the server, not here: <code>ULTRON_PROVIDER=local</code> (default) or
-              <code> cloud</code>, plus <code>ULTRON_LOCAL_MODEL</code>. Restart the API server after a change.
+              Voice mode uses the same local orchestrator conversation as Chat: local Nemotron with the
+              zero-cost policy. Paid cloud voice and inference paths are disabled. Restart the API server
+              after changing <code>ULTRON_LOCAL_MODEL</code> or <code>ULTRON_MAGNITUDE_BASE_URL</code>.
             </p>
 
             <label>
               Speech recognition
               <select value={settings.ears} onChange={(e) => update({ ears: e.target.value as Settings['ears'] })}>
-                <option value="browser">Instant (browser, live captions; audio goes to Microsoft/Google)</option>
-                <option value="whisper">Private (local Whisper, ~2–4 s slower)</option>
+                <option value="whisper">Private (local Whisper, default)</option>
+                <option value="browser">Browser recognizer (optional; may use browser vendor service)</option>
               </select>
             </label>
 
@@ -1515,6 +1430,9 @@ const CSS = `
 .jv-idle .jv-rings{opacity:.12}
 .jv-rings{transition:opacity .4s;opacity:.22}
 .jv-status{display:flex;align-items:center;gap:10px;font:600 13px/1 "Cascadia Mono",Consolas,monospace;letter-spacing:.35em;text-transform:uppercase;color:var(--acc)}
+.jv-resume{height:40px;padding:0 18px;border:1px solid var(--acc);border-radius:10px;background:color-mix(in srgb,var(--acc) 16%,transparent);color:var(--text);cursor:pointer;font:600 12px/1 "Cascadia Mono",Consolas,monospace;letter-spacing:.14em;text-transform:uppercase;transition:background .2s}
+.jv-resume:hover{background:color-mix(in srgb,var(--acc) 30%,transparent)}
+.jv-paused-text{max-width:min(560px,80vw);margin:0;text-align:center;font-size:13px;color:var(--muted);overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .jv-live{min-height:1.6em;max-width:min(560px,80vw);margin:0;text-align:center;font-size:17px;color:var(--text);opacity:.9}
 .jv-dot{width:8px;height:8px;border-radius:50%;background:var(--acc);box-shadow:0 0 10px var(--acc)}
 .jv-listening .jv-dot,.jv-speaking .jv-dot{animation:jv-blink 1.2s ease-in-out infinite}

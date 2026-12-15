@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react';
 import { useAppStore } from '../lib/store';
-import { fetchManagedAgents } from '../lib/api';
+import { orchestratorApi } from '../lib/orchestrator';
 
 type PulseState = 'idle' | 'inferencing' | 'agent-active' | 'hidden';
 
@@ -14,33 +14,39 @@ const PULSE_CONFIG: Record<Exclude<PulseState, 'hidden'>, { color: string; anima
     animation: 'pulse-glow 2s ease-in-out infinite',
   },
   'agent-active': {
-    color: 'var(--color-accent-purple)',
+    color: 'var(--color-accent-purple, var(--color-accent))',
     animation: 'pulse-travel 3s linear infinite',
   },
 };
 
 export function SystemPulse({ apiReachable }: { apiReachable: boolean | null }) {
   const isStreaming = useAppStore((s) => s.streamState.isStreaming);
-  const [hasRunningAgent, setHasRunningAgent] = useState(false);
+  const [hasRunningRun, setHasRunningRun] = useState(false);
 
-  // Poll for running agents every 30s
+  // Poll the orchestrator for active Agent Runs.
   useEffect(() => {
     if (apiReachable === false) return;
     const check = () =>
-      fetchManagedAgents()
-        .then((agents) => setHasRunningAgent(agents.some((a) => a.status === 'running')))
+      orchestratorApi
+        .listRuns({ limit: 80 })
+        .then((data) =>
+          setHasRunningRun(
+            data.runs.some((run) =>
+              ['running', 'planning', 'scheduled', 'ready', 'review_pending', 'integration_pending', 'implementation_complete', 'acceptance_pending'].includes(run.state),
+            ),
+          ),
+        )
         .catch(() => {});
-    check();
-    const interval = setInterval(check, 30000);
+    void check();
+    const interval = setInterval(check, 15000);
     return () => clearInterval(interval);
   }, [apiReachable]);
 
   if (apiReachable === false) return null;
 
-  // Priority: agent-active > inferencing > idle
   let state: PulseState = 'idle';
   if (isStreaming) state = 'inferencing';
-  if (hasRunningAgent) state = 'agent-active';
+  if (hasRunningRun) state = 'agent-active';
 
   const config = PULSE_CONFIG[state];
   const isTravel = state === 'agent-active';

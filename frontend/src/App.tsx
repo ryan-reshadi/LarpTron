@@ -1,35 +1,21 @@
-import { useEffect, useState, useCallback, useRef } from 'react';
-import { Routes, Route } from 'react-router';
+import { useEffect, useRef } from 'react';
+import { Navigate, Route, Routes } from 'react-router';
 import { Layout } from './components/Layout';
 import { ChatPage } from './pages/ChatPage';
 import { DashboardPage } from './pages/DashboardPage';
 import { SettingsPage } from './pages/SettingsPage';
-import { GetStartedPage } from './pages/GetStartedPage';
-import { AgentsPage } from './pages/AgentsPage';
-import { DataSourcesPage } from './pages/DataSourcesPage';
 import { LogsPage } from './pages/LogsPage';
 import { UltronPage } from './pages/UltronPage';
 import { CommandPalette } from './components/CommandPalette';
-import { SetupScreen } from './components/SetupScreen';
 import { Toaster } from './components/ui/sonner';
 import { useAppStore } from './lib/store';
-import { fetchModels, fetchServerInfo, fetchSavings, submitSavings, isTauri } from './lib/api';
+import { isTauri } from './lib/api';
 import { OptInModal } from './components/OptInModal';
 import { UpdateChecker } from './components/Desktop/UpdateChecker';
 import { track, hashId } from './lib/analytics';
 import { offerAnalyticsChoice } from './lib/analytics-invitation';
 
 export default function App() {
-  const [setupDone, setSetupDone] = useState(!isTauri());
-  const handleSetupReady = useCallback(() => {
-    setSetupDone(true);
-    // Only fire once per install — guard against setup screen re-appearing
-    // on reinstalls or dev reloads.
-    if (!localStorage.getItem('oj-setup-completed')) {
-      localStorage.setItem('oj-setup-completed', '1');
-      track('setup_completed', { preset: 'default' });
-    }
-  }, []);
   const prevModelRef = useRef<string>('');
   const setModels = useAppStore((s) => s.setModels);
   const setModelsLoading = useAppStore((s) => s.setModelsLoading);
@@ -66,75 +52,16 @@ export default function App() {
     return () => clearInterval(interval);
   }, [importOverlay]);
 
-  // Wait for desktop setup so a startup request cannot clear the models
-  // SetupScreen loaded before handing off to chat.
-  useEffect(() => {
-    if (!setupDone) return;
-    let cancelled = false;
-    setModelsLoading(true);
-    fetchModels()
-      .then((m) => {
-        if (!cancelled) setModels(m);
-      })
-      // Preserve models already loaded by setup if this refresh fails.
-      .catch(() => {})
-      .finally(() => {
-        if (!cancelled) setModelsLoading(false);
-      });
-    return () => { cancelled = true; };
-  }, [setupDone, setModels, setModelsLoading]);
+  // OpenUltron uses the orchestrator control plane for status, conversations and
+  // Work Items; the legacy /v1 models/savings endpoints are not mounted.
 
-  // Fetch server info
-  useEffect(() => {
-    if (!setupDone) return;
-    fetchServerInfo().then(setServerInfo).catch(() => {});
-  }, [setupDone, setServerInfo]);
-
-  // Poll savings and optionally share to Supabase
-  useEffect(() => {
-    const refresh = () =>
-      fetchSavings()
-        .then((data) => {
-          setSavings(data);
-          if (optInEnabled && optInDisplayName && data) {
-            const claudeEntry = data.per_provider.find(
-              (p) => p.provider === 'claude-fable-5',
-            );
-            const dollarSavings = claudeEntry ? claudeEntry.total_cost : 0;
-            const energySaved = data.per_provider.reduce(
-              (sum, p) => sum + (p.energy_wh || 0),
-              0,
-            );
-            const flopsSaved = data.per_provider.reduce(
-              (sum, p) => sum + (p.flops || 0),
-              0,
-            );
-            submitSavings({
-              anon_id: optInAnonId,
-              display_name: optInDisplayName,
-              email: optInEmail,
-              total_calls: data.total_calls,
-              total_tokens: data.total_tokens,
-              dollar_savings: dollarSavings,
-              energy_wh_saved: energySaved,
-              flops_saved: flopsSaved,
-              token_counting_version: data.token_counting_version ?? 1,
-            });
-          }
-        })
-        .catch(() => {});
-    refresh();
-    const interval = setInterval(refresh, 30000);
-    return () => clearInterval(interval);
-  }, [optInEnabled, optInDisplayName, optInEmail, optInAnonId]); // eslint-disable-line react-hooks/exhaustive-deps
-
-  // Wait for desktop setup before fetching identity or marking the dialog seen.
+  // The slim local app has no setup wizard; analytics choice opens directly.
   useEffect(() => offerAnalyticsChoice({
-    ready: setupDone,
+    ready: true,
     sharingModalSeen: optInModalSeen,
     open: () => setOptInModalOpen(true),
     markSharingModalSeen: markOptInModalSeen,
-  }), [setupDone, optInModalSeen, setOptInModalOpen, markOptInModalSeen]);
+  }), [optInModalSeen, setOptInModalOpen, markOptInModalSeen]);
 
   // Fire model_changed when the user switches models. First mount is
   // not a "change" — only emit when both prev and current are real and
@@ -185,10 +112,6 @@ export default function App() {
   }, [commandPaletteOpen, setCommandPaletteOpen, toggleSystemPanel]);
 
 
-  if (!setupDone) {
-    return <SetupScreen onReady={handleSetupReady} />;
-  }
-
   return (
     <>
       <UpdateChecker />
@@ -197,10 +120,11 @@ export default function App() {
           <Route index element={<ChatPage />} />
           <Route path="dashboard" element={<DashboardPage />} />
           <Route path="settings" element={<SettingsPage />} />
-          <Route path="get-started" element={<GetStartedPage />} />
-          <Route path="data-sources" element={<DataSourcesPage />} />
-          <Route path="agents" element={<AgentsPage />} />
           <Route path="logs" element={<LogsPage />} />
+          {/* Retired legacy pages redirect into the local control plane. */}
+          <Route path="get-started" element={<Navigate to="/dashboard" replace />} />
+          <Route path="data-sources" element={<Navigate to="/dashboard" replace />} />
+          <Route path="agents" element={<Navigate to="/dashboard" replace />} />
         </Route>
         {/* Full-screen, outside the sidebar layout. */}
         <Route path="ultron" element={<UltronPage />} />

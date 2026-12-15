@@ -1,4 +1,4 @@
-import { ChatArea } from '../components/Chat/ChatArea';
+import { OrchestratorChat } from '../components/OrchestratorChat';
 import { SystemPanel } from '../components/Chat/SystemPanel';
 import { useAppStore } from '../lib/store';
 
@@ -8,7 +8,7 @@ export function ChatPage() {
   return (
     <div className="flex h-full overflow-hidden">
       <div className="flex-1 min-w-0">
-        <ChatArea />
+        <OrchestratorChat />
       </div>
       {systemPanelOpen && <SystemPanel />}
     </div>
