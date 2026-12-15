@@ -13,6 +13,8 @@ Usage:
 from __future__ import annotations
 
 import json
+import shutil
+import subprocess
 import sys
 import tempfile
 from pathlib import Path
@@ -92,28 +94,32 @@ def check_case(
         return ok, f"work_items={len(after)}"
     if index == 1:
         ok = (
-            len(after) == 1
+            len(before) == 1
+            and len(after) == 1
             and after[0]["work_item_id"] == before[0]["work_item_id"]
             and after[0]["priority"] == 90
         )
-        return ok, f"priority={after[0]['priority']}"
+        return ok, f"priority={after[0]['priority'] if len(after) == 1 else None}"
     if index == 2:
         ok = (
-            len(after) == 2
+            len(before) == 1
+            and len(after) == 2
             and after[0] == before[0]
             and "documentation" in str(after[1]["title"]).lower()
         )
         return ok, f"work_items={len(after)}"
     if index == 3:
         ok = (
-            len(after) == 2
+            len(before) == 2
+            and len(after) == 2
             and after[0]["work_item_id"] == before[0]["work_item_id"]
             and after[0]["due_at"] == ""
         )
-        return ok, f"due_at={after[0]['due_at']!r}"
+        return ok, f"due_at={after[0]['due_at'] if len(after) == 2 else None!r}"
     if index == 4:
         ok = (
-            len(after) == 2
+            len(before) == 2
+            and len(after) == 2
             and after[1]["state"] == "cancelled"
             and after[0]["state"] != "cancelled"
         )
@@ -332,6 +338,42 @@ def measure_prompt_floor(provider: MagnitudeProvider) -> dict[str, object]:
     }
 
 
+def _init_git_project(path: Path) -> Path:
+    """Create a tiny real Git project so runnable Work Items follow path policy."""
+    git = shutil.which("git")
+    if not git:
+        raise RuntimeError("git is required for the benchmark project fixture")
+    path.mkdir(parents=True, exist_ok=True)
+    for args in (
+        ["init", "-q", "-b", "main"],
+        ["config", "user.name", "OpenUltron Benchmark"],
+        ["config", "user.email", "benchmark@example.invalid"],
+        ["config", "commit.gpgsign", "false"],
+    ):
+        subprocess.run(
+            [git, *args],
+            cwd=path,
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+    (path / "README.md").write_text("benchmark project\n", encoding="utf-8")
+    for args in (
+        ["add", "-A"],
+        ["commit", "-q", "-m", "initial"],
+    ):
+        subprocess.run(
+            [git, *args],
+            cwd=path,
+            check=True,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+    return path.resolve()
+
+
 def main() -> int:
     config = OrchestratorConfig.from_env()
     config.local_timeout = max(config.local_timeout, 120.0)
@@ -367,9 +409,10 @@ def main() -> int:
         calibration_provider.close()
     with tempfile.TemporaryDirectory() as tmp:
         home = Path(tmp)
+        project = _init_git_project(home / "project")
         env = {
             "ULTRON_HOME": str(home),
-            "ULTRON_PROJECT_ROOT": str(home),
+            "ULTRON_PROJECT_ROOT": str(project),
             "ULTRON_LOCAL_PROVIDER": "magnitude",
             "ULTRON_MAGNITUDE_BASE_URL": config.magnitude_base_url,
             "ULTRON_LOCAL_MODEL_ID": config.local_model,
@@ -381,9 +424,9 @@ def main() -> int:
         bench_config = OrchestratorConfig.from_env(env)
         orchestrator = Orchestrator(bench_config)
         try:
-            conversation_id = orchestrator.start_conversation("benchmark")[
-                "conversation_id"
-            ]
+            conversation_id = orchestrator.start_conversation(
+                "benchmark", project_path=str(project)
+            )["conversation_id"]
             results = []
             for index, case in enumerate(CASES):
                 before = [
@@ -393,21 +436,28 @@ def main() -> int:
                     )
                 ]
                 orchestrator.say(conversation_id, case["utterance"])
-                orchestrator.scheduler.drain(limit=20)
+                # This benchmark measures local interpretation and Work Item
+                # application only; do not execute Agent Run jobs that a
+                # runnable Work Item may dispatch during the cases.
+                orchestrator.scheduler.drain(
+                    lanes=["interactive"], limit=20
+                )
                 after = [
                     item.to_dict()
                     for item in orchestrator.store.list_work_items(
                         conversation_id=conversation_id, limit=200
                     )
                 ]
+                messages = orchestrator.store.list_messages(
+                    conversation_id, limit=200
+                )
+                message_id = messages[-2].message_id if len(messages) >= 2 else ""
                 outcome = [
                     event["data"]
                     for event in orchestrator.audit(limit=200)
                     if event["event_type"] == "local_interpretation_outcome"
-                    and event["subject_id"]
-                    == orchestrator.store.list_messages(
-                        conversation_id, limit=200
-                    )[-2].message_id
+                    and message_id
+                    and event["subject_id"] == message_id
                 ]
                 data = outcome[-1] if outcome else {}
                 parsed = data.get("outcome") in {

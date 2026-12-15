@@ -130,28 +130,47 @@ the new server module and both test trees. After the background notification
 audit, `tests/orchestrator`, `tests/cim` and `tests/server/test_ultron_local_mode.py`
 passed together (**430 passed, 3 skipped**; the skips are two platform symlink
 cases and the opt-in live test in the default run), and the focused notification
-suite passed (**17 passed**). After the Work Item / Agent Run rewrite and audit hardening, the full
-suites passed: `tests/orchestrator` **325 passed, 2 skipped**; `tests/cim` plus
-`tests/server` **655 passed, 1 skipped**; the frontend Vitest suite **136
-passed** (27 files) and `npm run build` succeeded; `ruff check` is clean. The
-opt-in live Magnitude + Nemotron 3.5 Bolt smoke test passed, and the six-case
-live benchmark passed 6/6 schema and semantic cases with 0 duplicate/invented
-operations (`ok: true`, 1486.3 average prompt tokens, 21.789 s average total
-latency, 9.606 s average time to first token). Live smoke on the slim server
-verified `/health`, SPA routes `/`, `/ultron`, `/dashboard`, `/ui` 404, local
-Piper TTS WAV output, immediate acknowledgement, a non-task local answer with
-zero Work Items/Runs, and a tracked to-do that stays non-runnable. Audit fixes
-added local-only speech enforcement, project-path validation for to-dos and
-runnable toggles, default-project resolution, recovery from blocked-permission
-runs, scope locking once a run exists, retryable items after cancelled or
-rejected runs, barge-in pause preservation, new-chat creation without a
-mounted chat view, the slim navigation palette, and legacy route redirects;
-the focused regressions are in `test_audit_regressions.py` and
+suite passed (**17 passed**). After the Work Item / Agent Run rewrite, audit hardening and final-HEAD
+validation, the full suites passed: `tests/orchestrator` **331 passed, 2
+skipped**; `tests/cim` plus `tests/server` **655 passed, 1 skipped**; the
+frontend Vitest suite **136 passed** (27 files) and `npm run build` succeeded;
+`ruff check` is clean. The opt-in live Magnitude + Nemotron 3.5 Bolt smoke test
+passed on final HEAD. The six-case live benchmark was rerun twice on the final
+code after fixing its temporary fixture: both runs reported 6/6 schema
+compliance, 6/6 semantic correctness, 0 duplicate/invented operations and
+`token_split_valid: true`. The final run measured 1510.5 average prompt tokens,
+14.682 s average total latency and 6.991 s average time to first token; the
+preceding run measured 1505.3, 14.167 s and 7.251 s. Earlier runs on the same
+day measured 1486.3, 1482.8 and 1482.7 prompt tokens with 21.789 s, 16.995 s
+and 18.437 s total latency. The benchmark now uses a temporary Git project and
+drains only the interactive interpretation lane so runnable Work Item runs
+cannot change state during no-op cases; empty results report failure instead
+of crashing. Live smoke on the slim server verified `/health`, SPA routes `/`,
+`/ultron`, `/dashboard`, `/ui` 404, local Piper TTS WAV output, immediate
+acknowledgement, a non-task local answer with zero Work Items/Runs, and a
+tracked to-do that stays non-runnable. Audit fixes added local-only speech
+enforcement, project-path validation for to-dos and runnable toggles,
+default-project resolution, recovery from blocked-permission runs, scope
+locking once a run exists, retryable items after cancelled or rejected runs,
+barge-in pause preservation, new-chat creation without a mounted chat view,
+the slim navigation palette, and legacy route redirects; the focused
+regressions are in `test_audit_regressions.py` and
 `speechController.test.ts`. Live smoke also verified `/api/workspace/default`,
 rejection of `C:/Windows` (409), resolution of a runnable item without a path
-to the default Git project, Piper/Kokoro-local TTS health, honest local STT
-unavailability, Dashboard project-path edit plus Retry run, and `/agents`
-redirecting to `/dashboard`.
+to the default Git project, Piper/Kokoro-local TTS health, Dashboard
+project-path edit plus Retry run, and `/agents` redirecting to `/dashboard`.
+
+Local voice input is verified in this environment. The project's expected
+`desktop`/`speech` extra dependencies (`faster-whisper` 1.2.1 and PyAV 18.1.1)
+were installed into `.venv` with `uv pip install`; `GET /v1/speech/health`
+returned `available: true` with `backend: faster-whisper`, and
+`POST /v1/speech/transcribe` transcribed a local Piper WAV of “Open the
+dashboard and show my work items.” exactly (`language: en`, 2.785 s,
+`backend: faster-whisper`). The first use downloaded the Whisper `base` model
+to the Hugging Face cache and CTranslate2 used `int8` on this CPU. On a fresh
+machine without that extra, the speech health route still reports local
+`faster-whisper` unavailable with the install reason; this machine now has it
+working.
 
 ## End-to-end state
 

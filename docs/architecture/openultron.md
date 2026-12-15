@@ -161,7 +161,9 @@ The decision for every model is visible in `GET /api/missions/providers` and
   anywhere; only the transcript reaches a model. Optional local TTS reads a
   reply back, and `/mute` turns that off per conversation. Cloud STT/TTS
   providers are refused even when cloud API keys or `ULTRON_ALLOW_CLOUD_TTS`
-  are present. When a backend is missing, `status()["stt"]` and
+  are present. The `desktop`/`speech` extras install `faster-whisper` and PyAV.
+  When installed, the first transcription downloads the Whisper model once to
+  the Hugging Face cache. When a backend is missing, `status()["stt"]` and
   `status()["tts"]` say so and the request is refused with the reason — no
   fake success.
 * **Permissions are code, not prompts.** `orchestrator/permissions.py` gives each

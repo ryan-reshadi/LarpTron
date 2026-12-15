@@ -5,6 +5,8 @@ from __future__ import annotations
 import importlib.util
 from pathlib import Path
 
+import pytest
+
 ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "scripts" / "benchmark_local_interpretation.py"
 
@@ -76,6 +78,15 @@ def test_token_breakdown_flags_prompt_below_static_floor():
     assert breakdown["conversation_context_and_utterance"] == -1
 
 
+def test_git_fixture_meets_runnable_project_policy(tmp_path: Path):
+    from ultron.orchestrator.workspace import is_git_repository
+
+    project = benchmark._init_git_project(tmp_path / "project")
+    assert project == (tmp_path / "project").resolve()
+    assert is_git_repository(str(project)) is True
+    assert (project / "README.md").is_file()
+
+
 def test_baseline_context_has_no_runtime_date_or_time():
     context = benchmark._BaselineContext()
     assert context.current_datetime == ""
@@ -129,6 +140,13 @@ def test_answered_case_without_mutation_is_correct():
     assert duplicate is False
     assert invented is False
     assert issues == []
+
+
+@pytest.mark.parametrize("index", [0, 1, 2, 3, 4])
+def test_empty_results_fail_instead_of_crashing(index: int):
+    semantic, note = benchmark.check_case(index, [], [])
+    assert semantic is False
+    assert note
 
 
 def _results_with_case(
