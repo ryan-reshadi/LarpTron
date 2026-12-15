@@ -305,8 +305,15 @@ class GitRepository:
         if not staging_path:
             return
         path = Path(staging_path)
+        if not path.exists() and not _is_link(path):
+            return
         if _is_link(path):
             # Never follow a link here: removing it must not touch its target.
+            # The worktree it replaced is gone, so drop its stale registration.
+            try:
+                project = self._project_for_staging(staging_path)
+            except RepositoryError:
+                project = ""
             try:
                 os.rmdir(path)
             except OSError:
@@ -314,6 +321,8 @@ class GitRepository:
                     path.unlink()
                 except OSError:
                     pass
+            if project:
+                self._run(["worktree", "prune"], cwd=project, check=False)
             return
         project = self._project_for_staging(staging_path)
         if project:
@@ -340,8 +349,10 @@ class GitRepository:
         resolved = Path(git_dir)
         if not resolved.is_absolute():
             resolved = Path(staging_path) / resolved
-        # <project>/.git  -> <project>
-        return str(resolved.parent)
+        # <project>/.git  -> <project>. Resolve first: when the staging path is a
+        # link, git reports a relative common directory and the link is about to
+        # be removed, so the raw join would name a path that no longer exists.
+        return str(resolved.resolve().parent)
 
     def fast_forward(self, project_id: str, revision: str) -> bool:
         project = self.project_root(project_id)

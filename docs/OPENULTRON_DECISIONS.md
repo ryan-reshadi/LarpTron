@@ -700,7 +700,9 @@ unchanged. One test writes through the swapped path first, which makes the
 project dirty, and asserts that `commit` still refuses and does not move the
 head. With the commit-time guard temporarily removed, both `commit` tests fail
 (the late write is committed onto the branch); with the guard restored, all
-three pass.
+three pass. Every out-of-tree write test also asserts that its staging tree is
+gone and that one worktree remains. `remove_staging` on a link removes the link,
+leaves the project untouched and prunes the stale worktree registration.
 
 **Known behaviour change:** a check that runs `git branch`, `git worktree add`
 or `git config` against its own worktree writes into the shared repository (refs,

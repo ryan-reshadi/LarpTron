@@ -80,6 +80,12 @@ def _canonical_state(repo: Repo) -> tuple[str, str]:
     return repo.head(), git(repo.path, "status", "--porcelain")
 
 
+def _assert_staging_removed(repo: Repo, staging: Path) -> None:
+    assert not staging.exists(), f"the staging tree {staging} must be removed"
+    worktrees = git(repo.path, "worktree", "list", "--porcelain")
+    assert worktrees.count("worktree ") == 1, worktrees
+
+
 def _docs_proposal(repo: Repo) -> tuple[str, list[str], str]:
     base = repo.head()
 
@@ -200,6 +206,8 @@ class TestRelativeTraversal:
             assert "not integrated" in str(refused.value)
             assert repo.head() == before[0]
             assert "relative-escape.txt" in git(repo.path, "status", "--porcelain")
+            repository.remove_staging(str(staging))
+            _assert_staging_removed(repo, staging)
         finally:
             repository.remove_staging(str(staging))
             escaped.unlink(missing_ok=True)
@@ -232,6 +240,8 @@ class TestRelativeTraversal:
             # No canonical change, so nothing refused this write.
             assert marker.read_text(encoding="utf-8") == "written by a check\n"
             assert _canonical_state(repo) == before
+            repository.remove_staging(str(staging))
+            _assert_staging_removed(repo, staging)
         finally:
             repository.remove_staging(str(staging))
             marker.unlink(missing_ok=True)
@@ -291,6 +301,8 @@ class TestAbsolutePaths:
             assert "after changed by a check" in printed
             assert marker.read_text(encoding="utf-8") == "changed by a check\n"
             assert _canonical_state(repo) == before
+            repository.remove_staging(str(staging))
+            _assert_staging_removed(repo, staging)
         finally:
             repository.remove_staging(str(staging))
 
@@ -362,6 +374,9 @@ class TestLinks:
             assert "canonical project changed" in str(refused.value)
             assert repo.head() == before[0]
             assert "link-escape.txt" in git(repo.path, "status", "--porcelain")
+            _remove_link(link)
+            repository.remove_staging(str(staging))
+            _assert_staging_removed(repo, staging)
         finally:
             _remove_link(link)
             escaped.unlink(missing_ok=True)
@@ -558,6 +573,20 @@ class TestStagingIdentity:
         finally:
             _remove_link(staging)
             git(repo.path, "worktree", "prune")
+
+    def test_remove_staging_on_a_swapped_path_keeps_the_project(
+        self, repo: Repo
+    ) -> None:
+        _, repository = _service(repo, commands=[])
+        staging = _replace_staging_with_link(repo, repository)
+        base = repo.head()
+        repository.remove_staging(str(staging))
+        assert not staging.exists(), "the junction must be removed"
+        assert repo.read("app.py") == "VALUE = 1\n"
+        assert repo.head() == base
+        assert git(repo.path, "status", "--porcelain") == ""
+        worktrees = git(repo.path, "worktree", "list", "--porcelain")
+        assert worktrees.count("worktree ") == 1, worktrees
 
     def test_commit_does_not_move_the_head_through_a_swapped_staging_path(
         self, repo: Repo
