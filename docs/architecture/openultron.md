@@ -318,7 +318,6 @@ targets. A second run reused all four running services with unchanged PIDs.
 | GET | `/api/notifications` | Durable completion notices (`conversation_id`, `unread_only`, `limit`) |
 | GET | `/api/conversations/{id}/notifications` | Conversation notices and unread count |
 | POST | `/api/conversations/{id}/notifications/{notification_id}/read` | Mark one notice read |
-| GET | `/ui` | Local mission page (list, detail, controls, create form) |
 
 Writes return 202/201 with the queued message or the mission; the model runs on
 a lane, not on the request thread.
@@ -363,16 +362,6 @@ reviewer passed the integrated diff. The live run exposed and fixed three
 issues that the stub could not: model rotation for the reviewer, a one-turn
 reviewer prompt that does not call tools, and test caches (`.pyc`,
 `.pytest_cache`) leaking into workspace diffs and CIM commits. See D-022.
-
-## Local web page
-
-`GET /ui` serves one static page from the API process. It lists missions, shows
-the selected mission's tasks, changes and recent audit, and offers approve,
-reject, pause, resume, cancel and a small create form. It calls only the same
-JSON API on the same origin, loads no external resource, and is sent with a
-restrictive Content-Security-Policy and `nosniff`. It has **no login**, so it is
-for a server bound to `127.0.0.1`; `docs/architecture/remote-access.md` records
-the requirements for reaching it from a phone without exposing the machine.
 
 ## Limits, stated plainly
 
