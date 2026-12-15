@@ -1,8 +1,10 @@
-"""Checks run in a confined context: environment, working directory, timeout.
+"""Checks run with a bounded environment, working directory and timeout.
 
 Each check is a command line, so project code can run inside it. These tests
-prove that the command does not inherit the server's credentials, cannot leave
-the staging tree through a relative path, and does not hang forever.
+prove that the command does not inherit the server's credentials, starts in the
+staging tree, and does not hang forever. They do not prove filesystem
+confinement: `tests/cim/test_cim_check_filesystem.py` shows that absolute, deep
+relative and junction access all reach outside staging.
 """
 
 from __future__ import annotations
@@ -205,7 +207,7 @@ class TestCheckWorkingDirectory:
         finally:
             repository.remove_staging(staging)
 
-    def test_a_relative_path_cannot_reach_the_source_checkout(
+    def test_a_few_parent_levels_do_not_reach_the_source_checkout(
         self, repo: Repo, tmp_path: Path
     ) -> None:
         staging_root = tmp_path / "staging"
@@ -230,8 +232,10 @@ class TestCheckWorkingDirectory:
                 )
                 evidence = repository.run_checks(staging, [probe])
                 printed = evidence[0].output.strip().splitlines()[-1].split()
-                # The project files are not reachable by going up from staging,
-                # while the staging copy itself is (app.py is part of the tree).
+                # A single `..` from staging does not reach the project files,
+                # while the staging copy itself is there (app.py is part of it).
+                # A deep constructed path does reach the checkout; see the
+                # filesystem suite.
                 assert printed == ["False", "False", "True"]
             finally:
                 repository.remove_staging(staging)

@@ -592,8 +592,9 @@ environment from a platform allowlist (`PATH`, `SYSTEMROOT`, `TEMP`, `HOME` and
 the like), every `ULTRON_*` name and an explicit passthrough list. A name that
 contains `KEY`, `TOKEN`, `SECRET`, `PASSWORD` or `CREDENTIAL` as a whole segment
 is never copied, even when listed; a check that needs a credential must read a
-file. Checks already ran with `cwd=staging`; a test now proves a relative path
-reaches the staged copy and not the source checkout. The check runs in its own
+file. Checks already ran with `cwd=staging`; a test now proves that a plain
+relative path reaches the staged copy. A computed deep relative path still
+reaches the source checkout; D-021 records that limit. The check runs in its own
 process group, and a timeout stops the whole tree with `taskkill /T` or
 `killpg`, then reports `timed out after N s` in the change reason.
 
@@ -655,18 +656,30 @@ the staging tree. An AppContainer profile would also need read access to the
 interpreter, the virtual environment and TEMP, and the project would still sit
 inside the same profile; that is a permission redesign, not a wrapper.
 
-**What each mechanism can and cannot guarantee:**
+**What each mechanism can and cannot guarantee on this host:** the host runs
+Windows with Python 3.11 in `.venv` inside the project, on an ordinary
+non-elevated account, with Git for Windows and no container runtime. The escape
+tests it must answer are `TestAbsolutePaths` (absolute read and write),
+`TestRelativeTraversal` (computed deep relative read and write) and `TestLinks`
+(junction read and write).
 
-| Mechanism | Guarantee | Why it is not confinement |
+| Mechanism | What it would guarantee here | What it would not do, and what it needs |
 |---|---|---|
-| `cwd` | The starting directory only | Any absolute path, a `../..` chain of the right depth, or a link inside the tree leaves it |
-| Environment allowlist | No inherited credential values | It changes no file permission; credential files stay readable |
-| Process group and tree kill | The lifetime of the processes a check starts | It stops nothing while the check runs, and a background child can outlive a passing check |
-| Python wrapper or command validation | It can choose the directory and refuse a string | It runs with the same token; code builds paths at runtime, and string checks are bypassable |
-| Windows job object | Process lifetime and resource limits | No filesystem boundary |
-| NTFS deny ACE | A real boundary for a distinct identity | The account that writes staging also runs CIM; denying it denies CIM too |
-| Restricted token (`CreateRestrictedToken`) | A real boundary when it can be launched | Needs `SeAssignPrimaryTokenPrivilege`, which a normal user does not hold, or an impersonation path; needs a native launcher outside `subprocess`; needs read grants for the interpreter, the virtual environment and TEMP |
-| AppContainer (lowbox token) | Default-deny with an explicit ACL grant on staging | Needs a `STARTUPINFOEX` launch path and read grants for the interpreter, the virtual environment, system DLLs and TEMP, while the project stays in the same profile; a partial version fails silently, so it was not attempted here |
+| `cwd` | Only the starting directory | The escape tests already leave it: absolute, deep relative and junction access succeed. |
+| Environment allowlist | No inherited credential value | No file permission changes; credential files stay readable, as the absolute read test shows. |
+| Process group and tree kill (`CREATE_NEW_PROCESS_GROUP`, `taskkill /T`, `killpg`) | Lifetime only: it stops the check's process tree on timeout | It does not stop a write while the check runs, and a background child can outlive a passing check. It is not a filesystem control. |
+| Python wrapper or command validation | A chosen directory and a refused command string | It runs with the same token, so absolute, relative and junction access still succeed; a runtime-built path bypasses a string check. |
+| Job object (`CreateJobObject`) | Process lifetime and resource limits; `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` would close the background-write window | It applies no path check: the three escape tests would still succeed. A job object is not a filesystem control. |
+| NTFS deny ACE | A real denial for a distinct SID | CIM uses the same token as the check, so denying that token denies CIM too. It needs an identity the check has and CIM does not. |
+| Restricted token (`CreateRestrictedToken` with restricting SIDs) | Access is re-checked against a reduced SID list, so the user profile and the checkout (granted to the user SID) are denied and the three escapes fail | **Not launchable from this process:** it holds neither `SeAssignPrimaryTokenPrivilege` nor `SeImpersonatePrivilege` (checked with `whoami /priv`), so `CreateProcessAsUser` and `CreateProcessWithTokenW` fail. It also needs a native launcher, and read/execute grants on `.venv\Scripts\python.exe`, `.venv\Lib\site-packages`, the base interpreter, system DLLs and TEMP. This host's `.venv` sits **inside the project**, so that grant is a project subtree. `HOME` must be redirected or checks lose user configuration. |
+| AppContainer profile (`CreateAppContainerProfile` + `STARTUPINFOEX`) | Kernel default-deny for the check and its descendants: the three escapes fail with an access error. The profile **can be created and deleted on this account without elevation** (verified here: HRESULT 0, a SID is returned) | It needs `PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES` in a `STARTUPINFOEX` launch path that `subprocess` does not offer, an ACL grant on the staging tree, and read/execute on `.venv\Scripts\python.exe`, `.venv\Lib\site-packages`, the base interpreter, system DLLs and TEMP; the `.venv` grant is again a project subtree. A partial implementation surfaces as a check error, not as a clean refusal. |
+| Separate OS account | The cleanest kernel boundary: staging granted to the check account, the checkout to the user; the three escapes are denied, and credential files in the user profile are invisible | Administrative setup this mission excludes: create the account and its profile, grant read on the interpreter, `.venv` (a project subtree) and TEMP, and give up the user's `HOME` and configuration. |
+| Container | A separate filesystem namespace: only a mounted staging tree is visible; the three escapes fail and a write elsewhere stays in the container layer | **Not available here:** no Docker or Windows container runtime is installed, and the mission excludes containers. It is also a large dependency. |
+
+Only the AppContainer row and the separate-account row would turn the escape
+tests from success into denial; the container would too, but it is not
+installed; a restricted token would, but this process cannot launch one; a job
+object and a process group would not.
 
 **Rejected alternatives:** A command-string scraper for absolute paths
 (bypassable, and the mission forbids a fake sandbox); copying the check into a
@@ -683,7 +696,11 @@ Windows account (`WinError 1314`); the junction test covers the same property.
 working-directory guarantees. `TestStagingIdentity` replaces a staging tree with
 a junction to the project after the checks and asserts that `commit` and
 `apply_patch` refuse it and that the canonical head, file and status stay
-unchanged.
+unchanged. One test writes through the swapped path first, which makes the
+project dirty, and asserts that `commit` still refuses and does not move the
+head. With the commit-time guard temporarily removed, both `commit` tests fail
+(the late write is committed onto the branch); with the guard restored, all
+three pass.
 
 **Known behaviour change:** a check that runs `git branch`, `git worktree add`
 or `git config` against its own worktree writes into the shared repository (refs,

@@ -210,7 +210,8 @@ class GitRepository:
                 raise RepositoryError(
                     f"the staging root {resolved_root} is inside the project "
                     f"{project}; staging must live outside the canonical "
-                    "checkout so a relative path cannot reach it"
+                    "checkout, otherwise a plain `..` from the check reaches "
+                    "project files"
                 )
             Path(root).mkdir(parents=True, exist_ok=True)
         path = tempfile.mkdtemp(

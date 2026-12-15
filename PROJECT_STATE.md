@@ -45,7 +45,7 @@ milestones are committed and unchanged.
 | Reach measured: `..` alone does not find the project, while a computed deep relative path, an absolute path, a junction and (where the account allows it) a symlink do reach it, for both reading and writing — the tests assert that the access **succeeded** | `TestRelativeTraversal`, `TestAbsolutePaths`, `TestLinks` |
 | A check that changes the canonical worktree, config, refs or hooks is detected, the change fails with `the canonical project changed` and nothing is integrated | `TestCanonicalIntegrity`, `TestAbsolutePaths` |
 | A read-only check of the canonical project still integrates | `TestCanonicalIntegrity::test_a_read_only_check_still_integrates` |
-| A staging path replaced by a link to the project after the checks is refused by `apply_patch` and `commit`; canonical head, file and status stay unchanged | `TestStagingIdentity` |
+| A staging path replaced by a link to the project after the checks is refused by `apply_patch` and `commit`; canonical head, file and status stay unchanged, and a late write through the link still does not reach the branch | `TestStagingIdentity` |
 | Passthrough and timeout settings reach the CIM from the orchestrator configuration | `test_orchestrator_security.py::TestCheckConfinement` |
 | Approval binds to a scope digest; after approval the goal, plan and criteria cannot change; mission updates are version-checked | `TestApprovalBinding` |
 | Patch contract: traversal, absolute paths, secret files and `.git` are refused before integration | `TestPatchBoundary`, `tests/cim/test_cim_contracts.py` |
@@ -64,8 +64,8 @@ milestones are committed and unchanged.
 | Speech, permission tiers, durable checkpoints | `test_orchestrator_speech_permissions.py` |
 | HTTP surface, CLI and the local web page | `test_orchestrator_api.py` |
 
-Last full run of the new suites: **272 passed, 2 skipped** (`tests/orchestrator`
-172 collected, 1 skipped; `tests/cim` 102 collected, 1 skipped). Each skip is a
+Last full run of the new suites: **273 passed, 2 skipped** (`tests/orchestrator`
+172 collected, 1 skipped; `tests/cim` 103 collected, 1 skipped). Each skip is a
 symbolic link that this Windows account cannot create (`WinError 1314`); a
 junction covers the same property on this platform. `ruff check` is clean on
 both packages, the new server module and both test trees.
@@ -128,8 +128,12 @@ integration if it was submitted, a revision if the change needs one.
   and the change is not integrated. `.git/index` and loose objects are not
   covered; a write outside the canonical project is not detected at all. The
   fingerprint covers the check's own run: a check that leaves a background
-  process can write after it. Genuine confinement needs an OS boundary (a
-  separate account, a container or an AppContainer profile); see D-021.
+  process can write after it. A check that runs `git branch`, `git worktree
+  add` or `git config` against its own worktree writes into the shared
+  repository and now fails as `refs`, `worktrees` or `config`; use `git init`
+  for throwaway repositories. Genuine confinement needs an OS boundary (a
+  separate account, a container or an AppContainer profile); see D-021 for
+  what each one would guarantee on this host.
 - The speech surface accepts transcripts; microphone capture is not part of this
   milestone. No TTS engine is bundled.
 - The web page (`/ui`) is local only and has no login. Do not bind the server to
