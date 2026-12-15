@@ -384,7 +384,9 @@ def create_orchestrator_router(
             return {
                 "conversation": {
                     **conversation.to_dict(),
-                    "speech_muted": orchestrator.conversations.speech_muted(conversation_id),
+                    "speech_muted": orchestrator.conversations.speech_muted(
+                        conversation_id
+                    ),
                 },
                 "messages": [message.to_dict() for message in messages],
                 "work_items": [item.to_dict() for item in items],
