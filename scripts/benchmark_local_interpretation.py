@@ -338,18 +338,25 @@ def measure_prompt_floor(provider: MagnitudeProvider) -> dict[str, object]:
     }
 
 
+BENCHMARK_DRAIN_LANES = ("interactive",)
+BENCHMARK_DRAIN_LIMIT = 20
+
+
+def drain_interpretation(orchestrator) -> None:
+    """Drain interactive interpretation jobs only; never execute Agent Run lanes."""
+    orchestrator.scheduler.drain(
+        lanes=list(BENCHMARK_DRAIN_LANES), limit=BENCHMARK_DRAIN_LIMIT
+    )
+
+
 def _init_git_project(path: Path) -> Path:
     """Create a tiny real Git project so runnable Work Items follow path policy."""
     git = shutil.which("git")
     if not git:
         raise RuntimeError("git is required for the benchmark project fixture")
     path.mkdir(parents=True, exist_ok=True)
-    for args in (
-        ["init", "-q", "-b", "main"],
-        ["config", "user.name", "OpenUltron Benchmark"],
-        ["config", "user.email", "benchmark@example.invalid"],
-        ["config", "commit.gpgsign", "false"],
-    ):
+
+    def _git(*args: str) -> None:
         subprocess.run(
             [git, *args],
             cwd=path,
@@ -358,19 +365,14 @@ def _init_git_project(path: Path) -> Path:
             text=True,
             timeout=60,
         )
+
+    _git("init", "-q", "-b", "main")
+    _git("config", "user.name", "OpenUltron Benchmark")
+    _git("config", "user.email", "benchmark@example.invalid")
+    _git("config", "commit.gpgsign", "false")
     (path / "README.md").write_text("benchmark project\n", encoding="utf-8")
-    for args in (
-        ["add", "-A"],
-        ["commit", "-q", "-m", "initial"],
-    ):
-        subprocess.run(
-            [git, *args],
-            cwd=path,
-            check=True,
-            capture_output=True,
-            text=True,
-            timeout=60,
-        )
+    _git("add", "-A")
+    _git("commit", "-q", "-m", "initial")
     return path.resolve()
 
 
@@ -436,12 +438,7 @@ def main() -> int:
                     )
                 ]
                 orchestrator.say(conversation_id, case["utterance"])
-                # This benchmark measures local interpretation and Work Item
-                # application only; do not execute Agent Run jobs that a
-                # runnable Work Item may dispatch during the cases.
-                orchestrator.scheduler.drain(
-                    lanes=["interactive"], limit=20
-                )
+                drain_interpretation(orchestrator)
                 after = [
                     item.to_dict()
                     for item in orchestrator.store.list_work_items(
@@ -525,6 +522,17 @@ def main() -> int:
                 "ok": summary["ok"],
                 "model": bench_config.local_model,
                 "base_url": bench_config.magnitude_base_url,
+                "fixture": {
+                    "project": "temporary git repository",
+                    "drain_lanes": list(BENCHMARK_DRAIN_LANES),
+                },
+                "limitations": [
+                    (
+                        "The original six benchmark utterances were not available "
+                        "in the repository; these six representative cases are "
+                        "used instead."
+                    )
+                ],
                 "cases": len(CASES),
                 "schema_compliance": summary["schema_compliance"],
                 "semantic_correct": summary["semantic_correct"],

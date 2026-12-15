@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import importlib.util
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -85,6 +86,36 @@ def test_git_fixture_meets_runnable_project_policy(tmp_path: Path):
     assert project == (tmp_path / "project").resolve()
     assert is_git_repository(str(project)) is True
     assert (project / "README.md").is_file()
+
+
+def test_drain_interpretation_skips_planning_jobs(tmp_path: Path):
+    from ultron.orchestrator.models import Lane
+    from ultron.orchestrator.scheduler import MissionScheduler
+    from ultron.orchestrator.store import OrchestratorStore
+
+    store = OrchestratorStore(str(tmp_path / "bench.db"))
+    try:
+        interactive = store.enqueue(
+            lane=Lane.INTERACTIVE.value, kind="interpret"
+        )
+        planning = store.enqueue(lane=Lane.PLANNING.value, kind="run_mission")
+        scheduler = object.__new__(MissionScheduler)
+        scheduler.store = store
+        scheduler.worker_id = "bench-test"
+        processed = []
+
+        def fake_execute(item):
+            processed.append((item.id, item.lane, item.kind))
+            store.finish_queue_item(item.id, status="done")
+            return {"status": "done"}
+
+        scheduler._execute = fake_execute
+        benchmark.drain_interpretation(SimpleNamespace(scheduler=scheduler))
+        assert processed == [(interactive.id, "interactive", "interpret")]
+        assert store.get_queue_item(interactive.id).status == "done"
+        assert store.get_queue_item(planning.id).status == "queued"
+    finally:
+        store.close()
 
 
 def test_baseline_context_has_no_runtime_date_or_time():

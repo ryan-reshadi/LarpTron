@@ -201,9 +201,11 @@ placeholder-looking string inside the user's utterance is preserved verbatim.
   to each case total, that date/time is absent from the baseline template, that
   crafted duplicate or invented operations make the report `ok` flag false,
   that empty result states fail safely instead of crashing, and that the
-  benchmark's temporary Git project satisfies the runnable path policy. The
-  benchmark drains only the interactive interpretation lane so Agent Run
-  lifecycle changes cannot alter Work Item state during a no-op case.
+  benchmark's temporary Git project satisfies the runnable path policy, and
+  that draining the benchmark skips queued planning jobs. The benchmark drains
+  only the interactive interpretation lane so Agent Run lifecycle changes
+  cannot alter Work Item state during a no-op case; its JSON report includes a
+  `fixture` field and a `limitations` field.
 * `tests/orchestrator/test_notifications.py` covers immediate background
   acknowledgement, continued prompts while a mission runs, active-job status
   questions without duplicate work, two missions finishing out of order while
@@ -225,19 +227,20 @@ placeholder-looking string inside the user's utterance is preserved verbatim.
 Hardware: the configured Magnitude server on this PC. Model:
 `hf:nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-4GB/Nemotron-3.5-Bolt-E4B-Q4_K_M.gguf`.
 
-Live six-utterance benchmark on the final pushed code (two consecutive runs
-after the benchmark fixture was fixed):
+Live six-utterance benchmark on the final code (three consecutive runs after
+the benchmark fixture was fixed):
 
-* **Both runs: 6/6 schema compliant, 6/6 semantically correct**, 0 duplicate
+* **All runs: 6/6 schema compliant, 6/6 semantically correct**, 0 duplicate
   or invented operations, and `token_split_valid: true`.
-* Final run: average prompt tokens **1510.5**, average total latency
-  **14.682 s**, average time to first token **6.991 s**. Per-case prompt
-  tokens were 1279-1631, total latency 11.844-18.906 s and time to first token
-  4.868-8.216 s; context plus utterance was 298.5 tokens on average.
-* Preceding run after the same fix: 1505.3 average prompt tokens, 14.167 s
-  average total latency, 7.251 s average time to first token; prompt tokens
-  1279-1625, total 12.609-15.500 s, time to first token 5.133-8.448 s, context
-  plus utterance 293.3.
+* Final run: average prompt tokens **1511.3**, average total latency
+  **14.609 s**, average time to first token **7.177 s**. Per-case prompt
+  tokens were 1279-1632, total latency 12.406-18.421 s and time to first token
+  4.793-8.457 s; context plus utterance was 299.3 tokens on average.
+* Two preceding runs after the same fix: 1510.5 and 1505.3 average prompt
+  tokens, 14.682 s and 14.167 s average total latency, 6.991 s and 7.251 s
+  average time to first token; prompt ranges 1279-1631 and 1279-1625, total
+  11.844-18.906 s and 12.609-15.500 s, time to first token 4.868-8.216 s and
+  5.133-8.448 s, context plus utterance 298.5 and 293.3.
 * Earlier runs on the same day gave the same 6/6 schema, 6/6 semantic and
   0 duplicate/invented results at 1486.3, 1482.8 and 1482.7 average prompt
   tokens, 21.789 s, 16.995 s and 18.437 s average total latency, and 9.606 s,
@@ -249,15 +252,15 @@ date/time and timezone are counted only in the conversation context):
 
 | Component | Tokens | Share |
 |---|---:|---:|
-| Stored prompt template | 832 | 55.08% |
-| Domain schema | 380 | 25.16% |
-| Conversation context plus utterance (includes runtime date/time) | 298.5 | 19.76% |
+| Stored prompt template | 832 | 55.05% |
+| Domain schema | 380 | 25.14% |
+| Conversation context plus utterance (includes runtime date/time) | 299.3 | 19.80% |
 | Conversation history | 0 | 0% |
-| **Total** | **1510.5** | **100%** |
+| **Total** | **1511.3** | **100%** |
 
 The parts sum exactly to the total.
 
-The irreducible template plus schema floor is **1212 tokens (80.24%)**. The stored template alone is **832 tokens**, above the prior compact target of
+The irreducible template plus schema floor is **1212 tokens (80.20%)**. The stored template alone is **832 tokens**, above the prior compact target of
 about 487 prompt tokens. The template is sent unchanged, as the mission
 requires.
  The domain schema is 380 tokens and keeps every required field,
@@ -280,22 +283,21 @@ invented operations, 0 incorrect ambiguity resolution, under 5 s average total
 latency and under 2 s average time to first token. The schema and semantic
 targets are met; ambiguity resolution is covered by the deterministic test
 suite, not by the six live cases. The latency targets are **not met**.
- At 1279-1631 prompt
-tokens on the final run, measured time to first token was 4.87-8.22 s; even the
-1212-token floor is far above 2 s, and total latency was 11.84-18.91 s. The
+ At 1279-1632 prompt
+tokens on the final run, measured time to first token was 4.79-8.46 s; even the
+1212-token floor is far above 2 s, and total latency was 12.41-18.42 s. The
 floor is set by the stored template (832 tokens), the required domain schema
 (380 tokens), and the model/hardware throughput. Conversation history is 0, so
 trimming history cannot close the gap.
 
 The Work Item contract added creation, update and cancellation operations, so
 prompt tokens grew from the earlier mission/task pass (1190.3 average) to
-1486.3-1510.5 average across live runs, with schema compliance and semantic
+1486.3-1511.3 average across live runs, with schema compliance and semantic
 correctness staying 6/6 and 0 duplicate/invented operations. The calibration
 baseline is fully empty, so runtime date/time and rendered context count in
 context instead of template.
-The opt-in live smoke test (`test_local_interpretation_live.py`) also passed
-through Magnitude with the Nemotron 3.5 Bolt id. Final post-audit checks
-(2026-12-15): `tests/orchestrator` **331 passed, 2 skipped**, `tests/cim` plus
+Final post-audit checks
+(2026-12-15): `tests/orchestrator` **332 passed, 2 skipped**, `tests/cim` plus
 `tests/server` **655 passed, 1 skipped**, frontend Vitest **136 passed** (27
 files), `npm run build` succeeded, and `ruff check` is clean. Live smoke on the
 slim server verified `/api/workspace/default` returns `default_project`,
@@ -305,15 +307,19 @@ block, TTS health reports Piper or Kokoro, `/ui` is 404, `/agents` redirects to
 `/dashboard`, and the Dashboard exposes project-path editing plus Retry run for
 blocked permission runs.
 
-Local voice input is verified on this machine. After installing the project's
-`desktop`/`speech` extra dependencies (`faster-whisper` 1.2.1 and PyAV 18.1.1)
-into the virtual environment, `GET /v1/speech/health` returned `available:
-true`, `backend: faster-whisper`, and `POST /v1/speech/transcribe` transcribed a
-local Piper WAV of “Open the dashboard and show my work items.” exactly, with
-`language: en`, `duration_seconds: 2.785375` and `backend: faster-whisper`.
+Local voice input is verified on this machine. The locked local-STT versions
+expected by the project's `desktop`/`speech` extras were installed into
+`.venv` with `uv pip install --python .venv/Scripts/python.exe
+"faster-whisper==1.2.1" "ctranslate2==4.7.1" "tokenizers==0.23.2"
+"av==16.1.0"`, matching `uv.lock` (the full extras were not installed, only
+these local-STT packages). `GET /v1/speech/health` returned `available: true`,
+`backend: faster-whisper`, and `POST /v1/speech/transcribe` transcribed a local
+Piper WAV of “Open the dashboard and show my work items.” exactly, with
+`language: en`, `duration_seconds: 2.69675` and `backend: faster-whisper`.
 The first use downloaded the Whisper `base` model to the Hugging Face cache;
 CTranslate2 selected `int8` on this CPU because `float16` is unsupported. The
-opt-in live Magnitude smoke test also passed on final HEAD.
+opt-in live Magnitude + Nemotron 3.5 Bolt smoke test passed again on this tree
+before the final commit.
 The original six benchmark utterances referenced by the mission were not
 present in the repository; the script contains six representative cases and
-records this limitation.
+its JSON report records this limitation in a `limitations` field.
