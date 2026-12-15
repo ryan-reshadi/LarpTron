@@ -18,7 +18,9 @@ def _log() -> logging.Logger:
 
 def _fake_api_root(tmp_path):
     root = tmp_path / "repo"
-    exe = root / ".venv" / ("Scripts/ultron.exe" if os.name == "nt" else "bin/ultron")
+    exe = root / ".venv" / (
+        "Scripts/python.exe" if os.name == "nt" else "bin/python"
+    )
     exe.parent.mkdir(parents=True)
     exe.write_text("", encoding="utf-8")
     return root
@@ -227,7 +229,8 @@ def test_ensure_api_starts_the_api_process(
     )
     assert len(started) == 1
     cmd, kwargs = started[0]
-    assert "serve" in cmd
+    assert "ultron.server.orchestrator_app" in cmd
+    assert "--host" in cmd and "--port" in cmd
     assert kwargs["env"]["ULTRON_ORCHESTRATOR_RUNTIME"] == "opencode"
     assert (
         kwargs["env"].get("ULTRON_OPENCODE_START_SERVER")
@@ -269,7 +272,7 @@ def test_ensure_api_restarts_an_idle_api_with_another_runtime(
     assert launcher._ensure_api(_log()) is True
     assert stopped == [launcher.API_PORT]
     assert len(started) == 1
-    assert "serve" in started[0]
+    assert "ultron.server.orchestrator_app" in started[0]
 
 
 def test_ensure_hud_reuses_a_running_hud(monkeypatch) -> None:
@@ -316,6 +319,8 @@ def test_main_passes_private_server_mode_to_the_api(tmp_path, monkeypatch) -> No
     monkeypatch.setattr(launcher, "HOME_DIR", home)
     monkeypatch.setattr(launcher, "ROOT", tmp_path / "repo")
     monkeypatch.setattr(launcher, "_ensure_opencode", lambda log: False)
+    monkeypatch.setattr(launcher, "_preflight_free_registry", lambda log: True)
+    monkeypatch.setattr(launcher, "_preflight_magnitude", lambda log: True)
     api_calls: list[bool] = []
 
     def fake_api(log, *, per_workspace_servers=False):
@@ -326,3 +331,56 @@ def test_main_passes_private_server_mode_to_the_api(tmp_path, monkeypatch) -> No
     monkeypatch.setattr(launcher, "_ensure_hud", lambda log: True)
     assert launcher.main([]) == 0
     assert api_calls == [True]
+
+
+def test_preflight_free_registry_rejects_paid_only(tmp_path, monkeypatch) -> None:
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setattr(launcher, "HOME_DIR", home)
+    paid = {"models": [{"provider": "openai", "model": "m", "cost_class": "paid"}]}
+    (home / "orchestrator-models.json").write_text(
+        json.dumps(paid),
+        encoding="utf-8",
+    )
+    assert launcher._preflight_free_registry(_log()) is False
+    free = {"models": [{"provider": "opencode", "model": "free", "cost_class": "free"}]}
+    (home / "orchestrator-models.json").write_text(
+        json.dumps(free),
+        encoding="utf-8",
+    )
+    assert launcher._preflight_free_registry(_log()) is True
+
+
+def test_preflight_magnitude_requires_model_listed(monkeypatch) -> None:
+    class Response:
+        def __init__(self, ids):
+            self._ids = ids
+
+        def raise_for_status(self):
+            return None
+
+        def json(self):
+            return {"data": [{"id": item} for item in self._ids]}
+
+    monkeypatch.setenv(
+        "ULTRON_LOCAL_MODEL_ID",
+        "hf:nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-4GB/"
+        "Nemotron-3.5-Bolt-E4B-Q4_K_M.gguf",
+    )
+    monkeypatch.setattr(
+        launcher.httpx,
+        "get",
+        lambda url, timeout=3.0: Response(["other/model.gguf"]),
+    )
+    assert launcher._preflight_magnitude(_log()) is False
+    monkeypatch.setattr(
+        launcher.httpx,
+        "get",
+        lambda url, timeout=3.0: Response(
+            [
+                "hf:nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-4GB/"
+                "Nemotron-3.5-Bolt-E4B-Q4_K_M.gguf"
+            ]
+        ),
+    )
+    assert launcher._preflight_magnitude(_log()) is True

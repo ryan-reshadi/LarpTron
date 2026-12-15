@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import json
 import logging
 import os
 import re
@@ -89,6 +90,99 @@ def _seed_models_file(log: logging.Logger) -> None:
         log.warning("Could not create %s: %s", target, exc)
 
 
+def _preflight_free_registry(log: logging.Logger) -> bool:
+    """Verify the model registry contains only allowed free hosted models."""
+    target = HOME_DIR / "orchestrator-models.json"
+    if not target.is_file():
+        log.error("Model registry %s is missing", target)
+        return False
+    try:
+        data = json.loads(target.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError) as exc:
+        log.error("Model registry %s is not valid JSON: %s", target, exc)
+        return False
+    models = data.get("models") if isinstance(data, dict) else data
+    if not isinstance(models, list):
+        log.error("Model registry %s must contain a models list", target)
+        return False
+    free = [
+        item
+        for item in models
+        if isinstance(item, dict)
+        and str(item.get("cost_class") or "").lower() == "free"
+        and str(item.get("provider") or "").lower() not in {
+            "ollama",
+            "llamacpp",
+            "llama.cpp",
+            "vllm",
+            "lmstudio",
+            "lm-studio",
+            "local",
+            "mlx",
+        }
+    ]
+    ignored = len(models) - len(free)
+    if ignored:
+        log.warning(
+            "Ignoring %d non-free or local entry(ies) in %s; only verified free "
+            "hosted models are eligible",
+            ignored,
+            target,
+        )
+    if not free:
+        log.error(
+            "Model registry %s has no verified free hosted models", target
+        )
+        return False
+    log.info("Free model registry verified: %d eligible model(s)", len(free))
+    return True
+
+
+def _preflight_magnitude(log: logging.Logger) -> bool:
+    """Verify Magnitude is running and lists the configured local model.
+
+    The launcher never starts Magnitude and never downloads a model.
+    """
+    base_url = (
+        os.environ.get("ULTRON_MAGNITUDE_BASE_URL")
+        or "http://127.0.0.1:10100/inference/v1"
+    ).strip().rstrip("/")
+    model = (
+        os.environ.get("ULTRON_LOCAL_MODEL_ID")
+        or "hf:nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-4GB/"
+        "Nemotron-3.5-Bolt-E4B-Q4_K_M.gguf"
+    ).strip()
+    try:
+        response = httpx.get(f"{base_url}/models", timeout=3.0)
+        response.raise_for_status()
+        payload = response.json()
+    except (httpx.HTTPError, ValueError) as exc:
+        log.error(
+            "Magnitude is not reachable at %s (%s); start Magnitude manually "
+            "and try again",
+            base_url,
+            exc,
+        )
+        return False
+    rows = payload.get("data") if isinstance(payload, dict) else None
+    models = [
+        str(item.get("id") or "")
+        for item in (rows or [])
+        if isinstance(item, dict)
+    ]
+    if model not in models:
+        log.error(
+            "Configured local model %s is not listed by Magnitude at %s; "
+            "available: %s",
+            model,
+            base_url,
+            ", ".join(models) or "none",
+        )
+        return False
+    log.info("Magnitude verified at %s with local model %s", base_url, model)
+    return True
+
+
 def _port_open(host: str, port: int) -> bool:
     try:
         with socket.create_connection((host, port), timeout=0.5):
@@ -100,7 +194,7 @@ def _port_open(host: str, port: int) -> bool:
 def _api_status(port: int = API_PORT) -> dict[str, Any] | None:
     try:
         response = httpx.get(
-            f"http://127.0.0.1:{port}/api/missions/status", timeout=3.0
+            f"http://127.0.0.1:{port}/api/status", timeout=3.0
         )
     except httpx.HTTPError:
         return None
@@ -277,15 +371,25 @@ def _ensure_api(
         log.error("Port %d is held by a program that is not Ultron", API_PORT)
         return False
 
-    exe = ROOT / ".venv" / ("Scripts/ultron.exe" if os.name == "nt" else "bin/ultron")
-    if not exe.is_file():
-        log.error("Ultron executable not found at %s", exe)
+    python = ROOT / ".venv" / (
+        "Scripts/python.exe" if os.name == "nt" else "bin/python"
+    )
+    if not python.is_file():
+        log.error("Ultron Python environment not found at %s", python)
         return False
     env = os.environ.copy()
     env["ULTRON_ORCHESTRATOR_RUNTIME"] = "opencode"
     if per_workspace_servers:
         env["ULTRON_OPENCODE_START_SERVER"] = "1"
-    cmd = [str(exe), "serve", "--host", "127.0.0.1", "--port", str(API_PORT)]
+    cmd = [
+        str(python),
+        "-m",
+        "ultron.server.orchestrator_app",
+        "--host",
+        "127.0.0.1",
+        "--port",
+        str(API_PORT),
+    ]
     log.info("Starting Ultron API: %s", " ".join(cmd))
     try:
         with open(HOME_DIR / "server.log", "ab") as out:
@@ -412,6 +516,18 @@ def main(argv: list[str] | None = None) -> int:
         os.environ.setdefault("UV_NO_SYNC", "1")
         _seed_models_file(LOG)
         LOG.info("Starting Ultron from %s", ROOT)
+        if not _preflight_free_registry(LOG):
+            raise RuntimeError(
+                "The free hosted model registry is missing or invalid. "
+                "Add at least one verified free hosted model to "
+                f"{HOME_DIR / 'orchestrator-models.json'}"
+            )
+        if not _preflight_magnitude(LOG):
+            raise RuntimeError(
+                "Magnitude is not ready. Start Magnitude on loopback with the "
+                "configured Nemotron model, then start Ultron again. "
+                "The launcher does not start or download models itself."
+            )
         shared_opencode = _ensure_opencode(LOG)
         api_ok = _ensure_api(LOG, per_workspace_servers=not shared_opencode)
         hud_ok = _ensure_hud(LOG)
