@@ -12,6 +12,7 @@ import {
   Sparkles,
 } from 'lucide-react';
 import { useOrchestratorSession } from '../hooks/useOrchestratorSession';
+import { AnswerSources } from './AnswerSources';
 import type { PendingAck } from '../hooks/useOrchestratorSession';
 import type { OrchestratorMessage } from '../lib/orchestrator';
 
@@ -44,6 +45,8 @@ function MessageRow({ message }: { message: OrchestratorMessage }) {
     (!message.state || message.state === 'received');
   return (
     <div
+      data-message-id={message.message_id}
+      data-role={message.role}
       className={`flex ${isUser ? 'justify-end' : 'justify-start'} ${
         isSystem ? 'justify-center' : ''
       }`}
@@ -84,6 +87,7 @@ function MessageRow({ message }: { message: OrchestratorMessage }) {
             </span>
           )}
         </div>
+        <AnswerSources sources={message.sources} />
         {message.error && (
           <div className="mt-2 flex items-center gap-1.5 text-xs" style={{ color: 'var(--color-error)' }}>
             <AlertCircle size={12} /> {message.error}

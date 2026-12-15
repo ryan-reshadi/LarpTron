@@ -1,5 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type React from 'react';
+import { AnswerSources } from '../components/AnswerSources';
+import type { AnswerSource } from '../lib/orchestrator';
 import { useNavigate } from 'react-router';
 import { BarChart3, History, Mic, MicOff, Send, Settings2, Square, X } from 'lucide-react';
 import {
@@ -33,7 +35,7 @@ import {
  */
 
 type Phase = 'idle' | 'listening' | 'thinking' | 'speaking';
-type Line = { role: 'user' | 'ultron' | 'system'; text: string; meta?: string };
+type Line = { role: 'user' | 'ultron' | 'system'; text: string; meta?: string; sources?: AnswerSource[] };
 
 const ACCENTS = {
   ultron: { label: 'Ultron red', c: '#ff2a1f' },
@@ -149,6 +151,7 @@ function cleanForSpeech(text: string, creator = ''): string {
     .replace(/\bbuilt on Ultron\b/gi, by)
     .replace(/[*_#`>~]/g, '')
     .replace(/\[(.*?)\]\(.*?\)/g, '$1')
+    .replace(/\bhttps?:\/\/\S+/gi, '')
     .replace(/\s+/g, ' ')
     .trim();
 }
@@ -309,7 +312,7 @@ export function UltronPage() {
       if (!text) continue;
       const role: Line['role'] =
         message.role === 'user' ? 'user' : message.role === 'assistant' ? 'ultron' : 'system';
-      lines.push({ role, text });
+      lines.push({ role, text, sources: message.sources });
       const ack = acks.get(message.message_id);
       if (ack) {
         lines.push({ role: 'ultron', text: ack });
@@ -604,9 +607,9 @@ export function UltronPage() {
     const user = messages.find((message) => message.message_id === pending.messageId);
     const reply = messages.find(
       (message) =>
-        message.role === 'assistant' &&
+        message.role === 'assistant' && !message.message_id.startsWith('msg-notif-') &&
         (message.seq || 0) > (user?.seq ?? pending.afterSeq) &&
-        (!message.reply_to || message.reply_to === pending.messageId),
+        message.reply_to === pending.messageId,
     );
     if (!reply) return;
     pendingReplyRef.current = null;
@@ -1038,6 +1041,7 @@ export function UltronPage() {
               <p key={i} className={`jv-line jv-${l.role}`}>
                 <b>{l.role === 'user' ? 'You' : l.role === 'ultron' ? 'Ultron' : 'System'}</b>
                 {l.text || <span className="jv-dots" aria-label="thinking">···</span>}
+                <AnswerSources sources={l.sources} />
               </p>
             ))}
           </div>

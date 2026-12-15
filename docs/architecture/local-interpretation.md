@@ -14,7 +14,7 @@ provider-neutral (`LocalModelProvider`); the configured provider is Magnitude
 2. The interactive lane claims `interpret_message` jobs in per-conversation
    order. When `local_provider` is enabled the local interpreter runs instead
    of the remote supervisor; there is no fallback to another provider.
-3. `LocalInterpreter` builds a compact, bounded context (active entity,
+3. Standalone questions use the question flow below. For remaining turns, `LocalInterpreter` builds a compact, bounded context (active entity,
    recent entities, pending clarification, relevant entities, current time and
    timezone) and renders the stored prompt template
    `src/ultron/orchestrator/prompts/LOCAL_INTERPRETATION_PROMPT.md`. The
@@ -52,8 +52,27 @@ One canonical contract separates conversation, retrieval and execution:
   `clarification_required`, `clarification_question`. Intents are
   `create_work_item`, `update_work_item`, `cancel_work_item`, `mixed`, `answer`
   and `clarify`.
-* A non-task message gets a short local Nemotron `answer` (outcome `answered`):
-  no work item is created, no Agent Run starts and no cloud model is called.
+* Standalone questions use the same typed and speech endpoints. Identity, bounded
+  arithmetic and country capitals can return a completed reply on submission.
+  An earlier pending turn or clarification takes precedence. Other public facts
+  use a short local prompt, with automatic retrieval for current facts, records
+  and uncertainty.
+* Set `ULTRON_TOOLS_ALLOWED=web` or add `web` to an existing allowlist to
+  enable lookup. An explicit `ULTRON_TOOLS_DENIED=web` disables it. Lookup
+  sends the standalone question or public subject to the provider. It shares
+  a 12-second deadline across retrieval and local synthesis. The public
+  population indicator and Guinness novel record have primary-source lookups.
+  General search uses the configured web search engine and its fallback.
+* Replies carry `reply_to` and a `sources` list of title/URL pairs. An immediate
+  answer also includes the persisted row in `data.assistant_message`. The HUD
+  displays source links separately from speech. The `question_answer` audit
+  event records route, elapsed time and outcome, including unavailable search
+  and insufficient evidence.
+* The offline country reference uses the World Bank's English country names,
+  codes and listed capitals (snapshot 2026-12-15). Live population answers
+  identify the year of the latest available annual estimate.
+  [World Bank country API](https://datahelpdesk.worldbank.org/knowledgebase/articles/898590-country-api-queries)
+  · [World Bank data terms](https://www.worldbank.org/en/about/legal/terms-of-use-for-datasets)
 * Task messages create or update a Work Item. `runnable` decides execution:
   ordinary to-dos stay tracked with no Agent Run; only runnable work items
   create runs, and retries or follow-ups create additional runs for the same
@@ -62,7 +81,7 @@ One canonical contract separates conversation, retrieval and execution:
 
 ## Immediate acknowledgement, background work and completion notices
 
-A slow reply is acknowledged immediately with **“Working on it, I'll get back
+A queued public question shows a quiet pending indicator. A task reply is acknowledged immediately with **“Working on it, I'll get back
 to you in a second.”** before interpretation or a run continues; `/` Chat and
 `/ultron` voice both show it and keep the conversation open. A run is accepted
 as background work on the existing scheduler lanes. In the Work Item model,

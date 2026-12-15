@@ -79,6 +79,7 @@ MESSAGE_TRANSITIONS: dict[MessageState, frozenset[MessageState]] = {
     MessageState.INTERPRETATION_PENDING: frozenset(
         {
             MessageState.INTERPRETED,
+            MessageState.COMPLETED,
             MessageState.NEEDS_CLARIFICATION,
             MessageState.FAILED,
         }
@@ -455,6 +456,7 @@ class Message:
     state: str = MessageState.RECEIVED.value
     request_id: str = ""
     reply_to: str = ""
+    sources: list[dict[str, str]] = field(default_factory=list)
     task_ids: list[str] = field(default_factory=list)
     mission_ids: list[str] = field(default_factory=list)
     error: str = ""
@@ -480,6 +482,7 @@ class Message:
             "state": self.state,
             "request_id": self.request_id,
             "reply_to": self.reply_to,
+            "sources": list(self.sources),
             "work_item_ids": list(self.task_ids),
             "run_ids": list(self.mission_ids),
             "task_ids": list(self.task_ids),

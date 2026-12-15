@@ -176,7 +176,7 @@ The decision for every model is visible in `GET /api/missions/providers` and
 
 ## Storage
 
-`~/.openjarvis/orchestrator.db` (WAL, schema v3) holds conversations,
+`~/.openjarvis/orchestrator.db` (WAL, schema v4) holds conversations,
 messages, work items, agent runs (legacy `missions`), sessions, changes
 (mirrored from CIM), audit, queue, preferences, provider state and operations.
 The former paid-authorization table was removed. `cim.db` sits beside it. Both

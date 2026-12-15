@@ -276,16 +276,18 @@ class Orchestrator:
             deadline = time.monotonic() + timeout
             while time.monotonic() < deadline:
                 message = self.store.get_message(result.message.message_id)
-                if message is None or message.state != "interpretation_pending":
+                if message is None or message.state in {"completed", "failed"}:
                     break
                 if self.recovery_report.get("scheduler_paused"):
                     break
                 time.sleep(0.1)
                 if not self._started:
                     self.scheduler.drain(limit=20)
-            reply = self.conversations.last_reply(conversation_id)
+            assistant = self.store.reply_for(result.message)
             payload = result.to_dict()
-            payload["reply"] = reply
+            payload["reply"] = assistant.content if assistant else ""
+            if assistant:
+                payload["data"]["assistant_message"] = assistant.to_dict()
             payload["state"] = message.state if message is not None else result.state
             return payload
         return result.to_dict()

@@ -39,7 +39,7 @@ from ultron.orchestrator.models import (
     new_id,
 )
 
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 DEFAULT_PAGE = 100
 MAX_PAGE = 500
 
@@ -362,6 +362,13 @@ class OrchestratorStore:
             self._conn.execute(
                 "ALTER TABLE notifications ADD COLUMN work_item_id "
                 "TEXT NOT NULL DEFAULT ''"
+            )
+        columns = {
+            row["name"] for row in self._conn.execute("PRAGMA table_info(messages)")
+        }
+        if "sources" not in columns:
+            self._conn.execute(
+                "ALTER TABLE messages ADD COLUMN sources TEXT NOT NULL DEFAULT '[]'"
             )
         if legacy_missions:
             self._migrate_legacy_missions()
@@ -698,6 +705,7 @@ class OrchestratorStore:
         state: str = MessageState.RECEIVED.value,
         request_id: str = "",
         reply_to: str = "",
+        sources: Iterable[dict[str, str]] = (),
         task_ids: Iterable[str] = (),
         mission_ids: Iterable[str] = (),
         message_id: str | None = None,
@@ -728,6 +736,7 @@ class OrchestratorStore:
                 state=str(state)[:32],
                 request_id=str(request_id or ""),
                 reply_to=str(reply_to or ""),
+                sources=list(sources),
                 task_ids=list(task_ids or []),
                 mission_ids=list(mission_ids or []),
                 created_at=_now(),
@@ -736,8 +745,8 @@ class OrchestratorStore:
             self._execute(
                 "INSERT INTO messages (message_id, conversation_id, seq, role, "
                 "content, modality, state, request_id, reply_to, task_ids, "
-                "mission_ids, error, created_at, updated_at) "
-                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                "mission_ids, error, created_at, updated_at, sources) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (
                     message.message_id,
                     message.conversation_id,
@@ -753,6 +762,7 @@ class OrchestratorStore:
                     "",
                     message.created_at,
                     message.updated_at,
+                    _json(message.sources),
                 ),
             )
             self._commit()
@@ -769,6 +779,7 @@ class OrchestratorStore:
             state=row["state"],
             request_id=row["request_id"],
             reply_to=row["reply_to"],
+            sources=_loads(row["sources"], []),
             task_ids=_loads(row["task_ids"], []),
             mission_ids=_loads(row["mission_ids"], []),
             error=row["error"],
@@ -780,6 +791,23 @@ class OrchestratorStore:
         with self._lock:
             row = self._execute(
                 "SELECT * FROM messages WHERE message_id = ?", (message_id,)
+            ).fetchone()
+        return self._message_row(row) if row else None
+
+    def has_pending_turn_before(self, message: Message) -> bool:
+        with self._lock:
+            return self._execute(
+                "SELECT 1 FROM messages WHERE conversation_id=? AND seq<? "
+                "AND role='user' AND state NOT IN ('completed','failed') LIMIT 1",
+                (message.conversation_id, message.seq),
+            ).fetchone() is not None
+
+    def reply_for(self, message: Message) -> Message | None:
+        with self._lock:
+            row = self._execute(
+                "SELECT * FROM messages WHERE conversation_id=? AND reply_to=? "
+                "AND role='assistant' ORDER BY seq LIMIT 1",
+                (message.conversation_id, message.message_id),
             ).fetchone()
         return self._message_row(row) if row else None
 

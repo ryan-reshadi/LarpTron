@@ -14,7 +14,13 @@ export interface OrchestratorConversation {
   updated_at?: number;
 }
 
+export interface AnswerSource {
+  title: string;
+  url: string;
+}
+
 export interface OrchestratorMessage {
+  sources?: AnswerSource[];
   message_id: string;
   conversation_id: string;
   seq: number;
@@ -115,7 +121,7 @@ export interface SendMessageResult {
   run_id: string;
   task_id: string;
   mission_id: string;
-  data: Record<string, unknown>;
+  data: Record<string, unknown> & { assistant_message?: OrchestratorMessage; question_pending?: boolean };
 }
 
 export interface WorkItemDetail {
@@ -285,6 +291,10 @@ export const orchestratorApi = {
   getConversation: (conversationId: string) =>
     orchestratorRequest<ConversationDetail>(
       `/api/conversations/${encodeURIComponent(conversationId)}`,
+    ),
+  recentMessages: (conversationId: string) =>
+    orchestratorRequest<{ messages: OrchestratorMessage[] }>(
+      `/api/conversations/${encodeURIComponent(conversationId)}/messages?limit=32`,
     ),
   sendMessage: (
     conversationId: string,

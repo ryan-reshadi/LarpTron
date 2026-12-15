@@ -20,6 +20,7 @@ export interface PendingAck {
   messageId: string;
   text: string;
   sentAt: number;
+  question?: boolean;
 }
 
 export interface OrchestratorSession {
@@ -85,6 +86,10 @@ export function useOrchestratorSession(pollMs = 1500): OrchestratorSession {
           return previous;
         }
         return next;
+      });
+      setOptimistic((current) => {
+        const persisted = new Set(detail.messages.map((m) => m.message_id));
+        return current.filter((m) => !persisted.has(m.message_id));
       });
       setWorkItems(detail.work_items);
       setRuns(detail.runs);
@@ -170,6 +175,36 @@ export function useOrchestratorSession(pollMs = 1500): OrchestratorSession {
     return () => window.clearInterval(id);
   }, [conversationId, pollMs, refresh]);
 
+  // Check only recent messages while waiting for a short answer. Full polling
+  // still reconciles the work items, notifications and conversation history.
+  useEffect(() => {
+    const pending = new Set(Object.values(acks).filter((ack) => ack.question).map((ack) => ack.messageId));
+    if (!conversationId || !pending.size) return;
+    let stopped = false;
+    let timer: number;
+    const check = async () => {
+      try {
+        const { messages } = await orchestratorApi.recentMessages(conversationId);
+        if (stopped || conversationRef.current !== conversationId) return;
+        const replies = messages.filter((m) => m.role === 'assistant' && m.reply_to && pending.has(m.reply_to));
+        if (replies.length) {
+          const ids = new Set(replies.map((m) => m.message_id));
+          setOptimistic((current) => [...current.filter((m) => !ids.has(m.message_id)), ...replies]);
+          setAcks((current) => {
+            const next = { ...current };
+            for (const reply of replies) delete next[reply.reply_to!];
+            return next;
+          });
+        }
+      } catch {
+        // A transient miss is retried by this poll and the regular refresh.
+      }
+      if (!stopped) timer = window.setTimeout(check, 200);
+    };
+    timer = window.setTimeout(check, 150);
+    return () => { stopped = true; window.clearTimeout(timer); };
+  }, [acks, conversationId]);
+
   // Sidebar / voice mode can request a new conversation or switch chats.
   useEffect(() => {
     const onNew = () => {
@@ -213,7 +248,7 @@ export function useOrchestratorSession(pollMs = 1500): OrchestratorSession {
           (message) =>
             message.role === 'assistant' &&
             (message.seq || 0) > (user?.seq ?? 0) &&
-            (!message.reply_to || message.reply_to === id),
+            message.reply_to === id,
         );
         const expired = Date.now() - pending.sentAt > 180000;
         const failed = user?.state === 'failed';
@@ -232,9 +267,7 @@ export function useOrchestratorSession(pollMs = 1500): OrchestratorSession {
     return [...serverMessages, ...pending].sort((a, b) => {
       const aSeq = a.seq || 0;
       const bSeq = b.seq || 0;
-      if (aSeq !== bSeq) return aSeq - bSeq;
-      // Optimistic messages have seq 0; put them after the server history.
-      return Number(Boolean(a.optimistic)) - Number(Boolean(b.optimistic));
+      return (aSeq || Infinity) - (bSeq || Infinity);
     });
   }, [serverMessages, optimistic]);
 
@@ -286,18 +319,31 @@ export function useOrchestratorSession(pollMs = 1500): OrchestratorSession {
         message_id: messageId,
         source: 'web',
       });
-      if (result.acknowledgement) {
+      if (conversationRef.current !== id) return result;
+      const assistant = result.data?.assistant_message;
+      if (assistant) {
+        setOptimistic((current) => [
+          ...current.filter((m) => m.message_id !== messageId && m.message_id !== assistant.message_id),
+          result.message, assistant,
+        ]);
+      }
+      if (result.acknowledgement || result.data?.question_pending) {
         setAcks((current) => ({
           ...current,
           [messageId]: {
             messageId,
-            text: result.acknowledgement,
+            text: result.acknowledgement || 'Thinking…',
             sentAt: Date.now(),
+            question: result.data?.question_pending,
           },
         }));
       }
-      window.setTimeout(() => void refresh(), 150);
-      window.setTimeout(() => void refresh(), 600);
+      if (!assistant && !result.data?.question_pending) {
+        window.setTimeout(() => void refresh(), 150);
+        window.setTimeout(() => void refresh(), 600);
+      } else if (result.data?.question_pending) {
+        setOptimistic((current) => [...current.filter((m) => m.message_id !== messageId), result.message]);
+      }
       return result;
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
