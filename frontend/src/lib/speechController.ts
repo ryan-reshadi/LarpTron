@@ -2,6 +2,7 @@ import { create } from 'zustand';
 import { synthesizeUltronVoice } from './api';
 import { buildVoiceRequest } from './voice';
 import type { VoicePrefs } from './voice';
+import type { UltronVoiceRequest } from './voice';
 
 /**
  * One speech queue for the whole app (voice mode + Dashboard resume button).
@@ -30,7 +31,27 @@ interface SpeechState {
 }
 
 let generation = 0;
+const ACK = "Working on it, I'll get back to you in a second.";
+let acknowledgement: { key: string; audio: Promise<Blob> } | undefined;
+
+function audioFor(sentence: string, request: UltronVoiceRequest, signal?: AbortSignal): Promise<Blob> {
+  if (sentence !== ACK) return synthesizeUltronVoice(sentence, request, signal);
+  const key = JSON.stringify(request);
+  if (acknowledgement?.key === key) return acknowledgement.audio;
+  const audio = synthesizeUltronVoice(sentence, request).catch((error) => {
+    if (acknowledgement?.audio === audio) acknowledgement = undefined;
+    throw error;
+  });
+  acknowledgement = { key, audio };
+  return audio;
+}
+
+export function warmAcknowledgement(prefs: VoicePrefs): void {
+  const request = buildVoiceRequest(prefs);
+  if (request?.provider === 'kokoro') void audioFor(ACK, request).catch(() => {});
+}
 let sentences: string[] = [];
+let fetchController: AbortController | null = null;
 let prefsSnapshot: SpeechPrefs | null = null;
 let paused = false;
 let wakeWaiter: (() => void) | null = null;
@@ -62,7 +83,7 @@ function context(): AudioContext {
 function splitSentences(text: string): string[] {
   const clean = text.replace(/\s+/g, ' ').trim();
   if (!clean) return [];
-  const parts = clean.match(/[^.!?…]+[.!?…]*\s*/g) || [clean];
+  const parts = clean.split(/(?<=[.!?…])\s+/);
   const out: string[] = [];
   for (const raw of parts) {
     let part = raw.trim();
@@ -102,12 +123,10 @@ function stopSource(): void {
   }
 }
 
-function waitIfPaused(gen: number): Promise<void> {
+function waitIfPaused(): Promise<void> {
   if (!paused) return Promise.resolve();
   return new Promise<void>((resolve) => {
-    wakeWaiter = () => {
-      if (gen === generation) resolve();
-    };
+    wakeWaiter = resolve;
   });
 }
 
@@ -215,15 +234,17 @@ function playBrowserSentence(text: string, gen: number): Promise<void> {
 async function runQueue(gen: number): Promise<void> {
   const prefs = prefsSnapshot;
   if (!prefs) return;
+  const signal = fetchController?.signal;
+  let nextAudio: Promise<Blob> | undefined;
   for (let index = 0; index < sentences.length; index++) {
     if (gen !== generation) return;
     const sentence = sentences[index];
     useSpeechStore.setState({ sentence });
-    await waitIfPaused(gen);
+    await waitIfPaused();
     if (gen !== generation) return;
 
     if (prefs.provider === 'browser') {
-      await waitIfPaused(gen);
+      await waitIfPaused();
       if (gen !== generation) return;
       await playBrowserSentence(sentence, gen);
       continue;
@@ -234,7 +255,13 @@ async function runQueue(gen: number): Promise<void> {
     try {
       const request = buildVoiceRequest(prefs);
       if (!request) throw new Error('Only local Piper/Kokoro or browser voice are supported');
-      blob = await synthesizeUltronVoice(sentence, request);
+      blob = await (nextAudio ?? audioFor(sentence, request, signal));
+      nextAudio = undefined;
+      if (gen === generation && index + 1 < sentences.length) {
+        nextAudio = audioFor(sentences[index + 1], request, signal);
+        // Playback can outlast a failed fetch. The next iteration reports it.
+        void nextAudio.catch(() => {});
+      }
     } catch (err) {
       if (gen !== generation) return;
       useSpeechStore.setState({
@@ -244,7 +271,7 @@ async function runQueue(gen: number): Promise<void> {
       return;
     }
     if (gen !== generation) return;
-    await waitIfPaused(gen);
+    await waitIfPaused();
     if (gen !== generation) return;
     await playBufferBlob(blob, gen);
   }
@@ -282,10 +309,14 @@ export const useSpeechStore = create<SpeechState>((set, get) => ({
     // A new reply replaces any old speech (including paused speech).
     generation += 1;
     const gen = generation;
+    fetchController?.abort();
+    fetchController = new AbortController();
     paused = false;
+    wakeWaiter?.();
     wakeWaiter = null;
     stopSource();
     activeBuffer = null;
+    activeResolve?.();
     activeResolve = null;
     resumeOffset = 0;
     if ('speechSynthesis' in window) window.speechSynthesis.cancel();
@@ -338,11 +369,14 @@ export const useSpeechStore = create<SpeechState>((set, get) => ({
 
   stop: () => {
     generation += 1;
+    fetchController?.abort();
     paused = false;
+    wakeWaiter?.();
     wakeWaiter = null;
     sentences = [];
     stopSource();
     activeBuffer = null;
+    activeResolve?.();
     activeResolve = null;
     resumeOffset = 0;
     if ('speechSynthesis' in window) window.speechSynthesis.cancel();

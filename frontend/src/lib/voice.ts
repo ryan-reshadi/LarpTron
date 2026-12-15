@@ -51,6 +51,17 @@ export const VOICE_DEFAULTS: VoicePrefs = {
 
 const PROVIDERS: VoiceProvider[] = ['piper', 'kokoro', 'browser'];
 
+export const MICHAEL_PRESET = {
+  voiceProvider: 'kokoro',
+  kokoroVoice: 'am_michael',
+  voiceCharacter: 'ultron',
+  voiceSpeed: 1,
+  voicePitch: -0.75,
+  voiceEffects: 0.16,
+  voiceReverb: 0.025,
+  ears: 'whisper',
+} as const;
+
 function numberIn(value: unknown, low: number, high: number, fallback: number): number {
   const n = typeof value === 'number' ? value : Number(value);
   if (!Number.isFinite(n)) return fallback;

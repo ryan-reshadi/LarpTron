@@ -125,6 +125,7 @@ voice = [
 ]
 # Piper: the small CPU-first local voice used by the HUD. One ~61 MB ONNX model
 # per voice, no API key, and no network request during synthesis.
+voice-kokoro-onnx = ["kokoro-onnx==0.6.1"]
 voice-piper = [
     # 1.9.1 is the tested API: piper_tts.PiperVoice + SynthesisConfig.
     "piper-tts>=1.9.1",

@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from fastapi import FastAPI, File, HTTPException, UploadFile
+from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, Response
 from fastapi.staticfiles import StaticFiles
@@ -98,13 +99,13 @@ def create_orchestrator_app(
         }
 
     @app.get("/v1/ultron/voice/info")
-    async def voice_info() -> dict[str, Any]:
+    def voice_info() -> dict[str, Any]:
         from ultron.speech import local_voice
 
         return local_voice.voice_info()
 
     @app.post("/v1/ultron/speak")
-    async def speak_local(payload: SpeakPayload) -> Response:
+    def speak_local(payload: SpeakPayload) -> Response:
         from ultron.speech import local_voice
         from ultron.speech.voice_profile import wav_bytes
 
@@ -150,7 +151,9 @@ def create_orchestrator_app(
                 fmt = candidate
                 break
         try:
-            result = orchestrator_factory().speech.transcribe(data, format=fmt)
+            result = await run_in_threadpool(
+                orchestrator_factory().speech.transcribe, data, format=fmt
+            )
         except Exception as exc:  # noqa: BLE001 - surface the local failure
             raise HTTPException(status_code=503, detail=str(exc)) from exc
         return {
@@ -162,7 +165,7 @@ def create_orchestrator_app(
         }
 
     @app.get("/v1/speech/health")
-    async def speech_health() -> dict[str, Any]:
+    def speech_health() -> dict[str, Any]:
         stt = orchestrator_factory().speech.status().get("stt") or {}
         return {
             "available": bool(stt.get("available")),
@@ -171,7 +174,7 @@ def create_orchestrator_app(
         }
 
     @app.get("/v1/speech/tts/health")
-    async def tts_health() -> dict[str, Any]:
+    def tts_health() -> dict[str, Any]:
         try:
             from ultron.speech import local_voice
 

@@ -14,15 +14,19 @@ female (prefix ``z`` → ``lang_code="z"``).
 from __future__ import annotations
 
 import builtins
+import importlib.util
 import io
 import logging
 import sys
 import threading
 import types
 from collections import OrderedDict
+from functools import lru_cache
+from pathlib import Path
 from typing import Any, Dict, List
 
 from ultron.core.registry import TTSRegistry
+from ultron.speech import kokoro_assets
 from ultron.speech.tts import TTSBackend, TTSResult
 
 logger = logging.getLogger(__name__)
@@ -48,6 +52,22 @@ _DEFAULT_VOICE_ID = "af_heart"
 # warning to stdout when it is omitted, which lands mid-conversation in voice mode.
 _KOKORO_REPO_ID = "hexgrad/Kokoro-82M"
 _IMPORT_LOCK = threading.RLock()
+_ONNX_LOCK = threading.Lock()
+
+
+@lru_cache(maxsize=1)
+def _onnx_engine(directory: Path) -> Any:
+    import onnxruntime as ort
+    from kokoro_onnx import Kokoro
+
+    options = ort.SessionOptions()
+    options.intra_op_num_threads = 4
+    session = ort.InferenceSession(
+        str(directory / kokoro_assets.MODEL),
+        options,
+        providers=["CPUExecutionProvider"],
+    )
+    return Kokoro.from_session(session, str(directory / kokoro_assets.BANK))
 
 
 def _import_kokoro() -> Any:
@@ -270,6 +290,45 @@ class KokoroTTSBackend(TTSBackend):
         speed: float = 1.0,
         output_format: str = "wav",
     ) -> TTSResult:
+        if (
+            not self._model_path
+            and voice_id.startswith(("a", "b"))
+            and kokoro_assets.model_dir().is_dir()
+        ):
+            if not kokoro_assets.ready():
+                raise RuntimeError(
+                    f"Missing or corrupt Kokoro assets. {kokoro_assets.HINT}"
+                )
+            from ultron.speech.voice_profile import wav_bytes
+
+            with _ONNX_LOCK:
+                try:
+                    engine = _onnx_engine(kokoro_assets.model_dir())
+                except ImportError as exc:
+                    raise RuntimeError(kokoro_assets.HINT) from exc
+                if voice_id not in engine.voices:
+                    raise ValueError(f"Unknown English Kokoro voice: {voice_id}")
+                lang = "en-us" if voice_id.startswith("a") else "en-gb"
+                audio, rate = engine.create(
+                    text, voice=voice_id, speed=speed, lang=lang
+                )
+            if output_format.lower() == "wav":
+                encoded = wav_bytes(audio, rate)
+            else:
+                import soundfile as sf
+
+                buf = io.BytesIO()
+                sf.write(buf, audio, rate, format=output_format.upper())
+                encoded = buf.getvalue()
+            return TTSResult(
+                audio=encoded,
+                format=output_format,
+                sample_rate=rate,
+                voice_id=voice_id,
+                duration_seconds=len(audio) / rate,
+                metadata={"backend": "kokoro", "runtime": "onnx", "lang_code": lang},
+            )
+
         import numpy as np
         import soundfile as sf
 
@@ -303,6 +362,11 @@ class KokoroTTSBackend(TTSBackend):
         )
 
     def available_voices(self) -> List[str]:
+        if kokoro_assets.ready() and importlib.util.find_spec("kokoro") is None:
+            import numpy as np
+
+            with np.load(kokoro_assets.model_dir() / kokoro_assets.BANK) as bank:
+                return sorted(v for v in bank.files if v.startswith(("a", "b")))
         # Curated subset of Kokoro v1.x voices. The full catalog is larger;
         # the list here covers the languages Ultron users most commonly
         # ask for and avoids voice IDs that have changed across Kokoro
@@ -316,6 +380,7 @@ class KokoroTTSBackend(TTSBackend):
             "af_sky",
             "am_adam",
             "am_michael",
+            "am_fenrir",
             # British English
             "bf_emma",
             "bf_isabella",
@@ -337,6 +402,15 @@ class KokoroTTSBackend(TTSBackend):
         ]
 
     def health(self) -> bool:
+        if not self._model_path and kokoro_assets.model_dir().is_dir():
+            if not kokoro_assets.ready():
+                return False
+            try:
+                with _ONNX_LOCK:
+                    _onnx_engine(kokoro_assets.model_dir())
+                return True
+            except (ImportError, RuntimeError, OSError, ValueError):
+                return False
         # Check the shared model, not the English pipeline: language-specific
         # G2P problems surface at synthesis time for the voice actually used.
         # Use the same lock as synthesis so concurrent health probes cannot

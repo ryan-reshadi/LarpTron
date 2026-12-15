@@ -3,6 +3,7 @@ import { apiFetch } from './api';
 /** Shared client for the OpenUltron control plane (`/api/...`). */
 
 export interface OrchestratorConversation {
+  speech_muted?: boolean;
   conversation_id: string;
   title: string;
   profile?: string;
@@ -303,6 +304,11 @@ export const orchestratorApi = {
     orchestratorRequest<SendMessageResult>(
       `/api/conversations/${encodeURIComponent(conversationId)}/messages`,
       jsonRequest('POST', payload),
+    ),
+  sendSpeech: (conversationId: string, transcript: string, messageId: string) =>
+    orchestratorRequest<SendMessageResult | { state: 'muted'; reason: string }>(
+      `/api/conversations/${encodeURIComponent(conversationId)}/speech`,
+      jsonRequest('POST', { transcript, message_id: messageId }),
     ),
 
   listWorkItems: (params: { conversation_id?: string; limit?: number } = {}) => {

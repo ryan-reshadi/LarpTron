@@ -14,6 +14,7 @@ import type { UltronVoiceInfo } from '../lib/api';
 import { drawSphere, fire, makeMesh } from '../lib/neuralSphere';
 import {
   VOICE_DEFAULTS,
+  MICHAEL_PRESET,
   buildVoiceRequest,
   isAbortError,
   normalizeVoicePrefs,
@@ -23,6 +24,7 @@ import type { VoiceCharacter, VoicePrefs, VoiceProvider } from '../lib/voice';
 import { useOrchestratorSession } from '../hooks/useOrchestratorSession';
 import {
   isSpeechResumePhrase,
+  warmAcknowledgement,
   useSpeechStore,
 } from '../lib/speechController';
 
@@ -55,6 +57,7 @@ const KOKORO_VOICES = [
   ['bf_isabella', 'Isabella — British female'],
   ['am_adam', 'Adam — American male'],
   ['am_michael', 'Michael — American male'],
+  ['am_fenrir', 'Fenrir — American male'],
   ['af_heart', 'Heart — American female'],
   ['af_bella', 'Bella — American female'],
 ] as const;
@@ -200,7 +203,7 @@ export function UltronPage() {
   const pauseSpeech = useSpeechStore((s) => s.pause);
   const resumeSpeech = useSpeechStore((s) => s.resume);
   const stopSpeech = useSpeechStore((s) => s.stop);
-  const pendingReplyRef = useRef<{ messageId: string; afterSeq: number } | null>(null);
+  const pendingReplyRef = useRef<{ messageId: string; afterSeq: number; startedAt: number } | null>(null);
   const turnRef = useRef(0);
   const [showSettings, setShowSettings] = useState(false);
   type Action = { ts: number; channel: string; tool: string; args: string; result: string };
@@ -229,7 +232,7 @@ export function UltronPage() {
   const [phase, setPhase] = useState<Phase>('idle');
   const [log, setLog] = useState<Line[]>([]);
   const [draft, setDraft] = useState('');
-  const [stats, setStats] = useState({ firstWord: 0, served: '—' });
+  const [stats, setStats] = useState({ replyMs: 0, served: '—' });
 
   // Local Nemotron interpreter status from the orchestrator control plane.
   type BrainStatus = { provider?: string; local_model?: string; privacy_level?: string };
@@ -522,7 +525,7 @@ export function UltronPage() {
 
   // ------------------------------------------------------------- conversation
   const finishReply = useCallback(
-    (raw: string) => {
+    (raw: string, startedAt: number) => {
       const s = settingsRef.current;
       const shown = cleanForSpeech(raw, s.creator);
       if (!shown) {
@@ -531,10 +534,10 @@ export function UltronPage() {
       }
       say({ role: 'ultron', text: shown });
       spokenRef.current = shown;
-      setStats((st) => ({ ...st, served: 'Local Nemotron' }));
+      setStats({ replyMs: performance.now() - startedAt, served: 'Ultron' });
       awakeRef.current = Date.now() + FOLLOW_UP_MS;
       setAwakeUntil(awakeRef.current);
-      if (s.speakReplies) {
+      if (s.speakReplies && !orchestratorRef.current.conversation?.speech_muted) {
         void speakSpeech(shown, { ...voicePrefs(s), browserVoice: s.browserVoice });
         go('speaking');
       } else {
@@ -546,17 +549,17 @@ export function UltronPage() {
   );
 
   const respond = useCallback(
-    async (text: string) => {
+    async (text: string, speech = false) => {
       const s = settingsRef.current;
       voiceErrorRef.current = '';
       const t0 = performance.now();
       const turnId = ++turnRef.current;
       pendingReplyRef.current = null;
-      setStats((st) => ({ ...st, firstWord: 0 }));
+      setStats((st) => ({ ...st, replyMs: 0 }));
       go('thinking');
       say({ role: 'user', text });
       try {
-        const result = await orchestratorRef.current.sendMessage(text);
+        const result = await orchestratorRef.current.sendMessage(text, speech);
         if (turnRef.current !== turnId) return;
         if (!result) {
           say({ role: 'system', text: 'The local orchestrator did not answer. Check that the API server is running.' });
@@ -566,26 +569,26 @@ export function UltronPage() {
         if (result.acknowledgement) {
           say({ role: 'ultron', text: result.acknowledgement });
           spokenRef.current = result.acknowledgement;
-          if (s.speakReplies) {
+          if (s.speakReplies && !orchestratorRef.current.conversation?.speech_muted) {
             void speakSpeech(result.acknowledgement, { ...voicePrefs(s), browserVoice: s.browserVoice });
-            setStats((st) => ({ ...st, firstWord: performance.now() - t0 }));
             go('speaking');
           }
         }
         if (result.reply && result.reply.trim()) {
           pendingReplyRef.current = null;
-          finishReply(result.reply);
+          finishReply(result.reply, t0);
           return;
         }
         pendingReplyRef.current = {
           messageId: result.message.message_id,
           afterSeq: result.message.seq || 0,
+          startedAt: t0,
         };
       } catch (err) {
         if (turnRef.current !== turnId) return;
         say({
           role: 'system',
-          text: `The local orchestrator did not answer (${err instanceof Error ? err.message : String(err)}).`,
+          text: err instanceof Error ? err.message : String(err),
         });
         resume();
       }
@@ -613,7 +616,7 @@ export function UltronPage() {
     );
     if (!reply) return;
     pendingReplyRef.current = null;
-    finishReply(reply.content);
+    finishReply(reply.content, pending.startedAt);
   }, [orchestrator.messages, finishReply]);
 
   // Speech finished on its own -> go back to listening (or standby).
@@ -631,8 +634,48 @@ export function UltronPage() {
     say({ role: 'system', text: `Voice: ${speechError}` });
   }, [speechError, say]);
 
-  // Completion notifications from the orchestrator are spoken through the
-  // shared chat transcript; voice mode uses the same conversation and API.
+  // Only announce new notices for the current conversation. A poll or
+  // reconnect may return the same unread records repeatedly.
+  const voiceOpenedAt = useRef(Date.now() / 1000);
+  const announced = useRef(new Set<string>());
+  const playbackProfile = JSON.stringify([
+    buildVoiceRequest(voicePrefs(settings)), settings.browserVoice, settings.speakReplies,
+    Boolean(orchestrator.conversation?.speech_muted),
+  ]);
+  const previousProfile = useRef(playbackProfile);
+  useEffect(() => {
+    if (previousProfile.current !== playbackProfile && useSpeechStore.getState().status !== 'idle') {
+      stopSpeech();
+    }
+    previousProfile.current = playbackProfile;
+  }, [playbackProfile, stopSpeech]);
+  useEffect(() => {
+    const notes = orchestrator.notifications.filter((note) =>
+      note.conversation_id === orchestrator.conversationId &&
+      note.created_at >= voiceOpenedAt.current && !note.read && note.body &&
+      !announced.current.has(note.notification_id),
+    );
+    if (!settings.speakReplies || orchestrator.conversation?.speech_muted) {
+      for (const note of notes) announced.current.add(note.notification_id);
+      return;
+    }
+    if (useSpeechStore.getState().status !== 'idle' || pendingReplyRef.current ||
+        phaseRef.current === 'thinking' || testingVoice) return;
+    const next = notes.sort((a, b) => a.created_at - b.created_at)[0];
+    if (next) {
+      announced.current.add(next.notification_id);
+      spokenRef.current = next.body;
+      go('speaking');
+      void speakSpeech(next.body, { ...voicePrefs(settings), browserVoice: settings.browserVoice });
+    }
+  }, [orchestrator.notifications, orchestrator.conversation, orchestrator.conversationId,
+      speechStatus, settings, phase, testingVoice, go, speakSpeech]);
+
+  useEffect(() => {
+    if (!settings.speakReplies || settings.voiceProvider !== 'kokoro') return;
+    const timer = window.setTimeout(() => warmAcknowledgement(voicePrefs(settings)), 350);
+    return () => window.clearTimeout(timer);
+  }, [settings]);
 
   /** Shared by both ears: filter noise, apply the wake word, then answer. */
   const handleHeard = useCallback(
@@ -680,7 +723,7 @@ export function UltronPage() {
         if (!awake && !WAKE.test(said)) return ignore('no “Ultron” wake word — turn it off in Settings to talk freely');
         said = said.replace(new RegExp(`^.*?${WAKE.source}[,.!?]?\\s*`, 'i'), '') || 'Yes?';
       }
-      await respond(said);
+      await respond(said, true);
     },
     [go, pauseSpeech, respond, resume, resumeSpeech],
   );
@@ -1092,8 +1135,8 @@ export function UltronPage() {
             </dd>
             <dt>Answered by</dt>
             <dd title={stats.served}>{stats.served}</dd>
-            <dt>First word</dt>
-            <dd>{stats.firstWord ? `${(stats.firstWord / 1000).toFixed(1)} s` : '—'}</dd>
+            <dt>Reply time</dt>
+            <dd>{stats.replyMs ? `${(stats.replyMs / 1000).toFixed(2)} s` : '—'}</dd>
             <dt>Ears</dt>
             <dd>{settings.ears === 'browser' ? `Browser · ${settings.lang}` : 'Whisper · local'}</dd>
             <dt>Voice</dt>
@@ -1202,11 +1245,14 @@ export function UltronPage() {
               </select>
             </label>
 
+            <button type="button" onClick={() => update(MICHAEL_PRESET)}>
+              Use Michael · local Ultron preset
+            </button>
             <label>
               Voice engine
               <select value={settings.voiceProvider} onChange={(e) => update({ voiceProvider: e.target.value as VoiceProvider })}>
                 <option value="piper">Piper — local neural, fast on CPU</option>
-                <option value="kokoro">Kokoro — local neural (needs the voice extra)</option>
+                <option value="kokoro">Kokoro — local neural</option>
                 <option value="browser">System voice — the browser's OS voice</option>
               </select>
             </label>
@@ -1241,9 +1287,9 @@ export function UltronPage() {
               <label>
                 Voice
                 <select value={settings.kokoroVoice} onChange={(e) => update({ kokoroVoice: e.target.value })}>
-                  {KOKORO_VOICES.map(([id, name]) => (
+                  {(selectedProvider?.voices ?? KOKORO_VOICES.map(([id]) => id)).map((id) => (
                     <option key={id} value={id}>
-                      {name}
+                      {KOKORO_VOICES.find(([voice]) => voice === id)?.[1] ?? id}
                     </option>
                   ))}
                 </select>

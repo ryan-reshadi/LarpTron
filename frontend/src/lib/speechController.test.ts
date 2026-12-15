@@ -4,7 +4,8 @@ vi.mock('./api', () => ({
   synthesizeUltronVoice: vi.fn(async () => new Blob(['RIFF'], { type: 'audio/wav' })),
 }));
 
-import { __resetSpeechForTests, useSpeechStore, type SpeechPrefs } from './speechController';
+import { __resetSpeechForTests, useSpeechStore, warmAcknowledgement, type SpeechPrefs } from './speechController';
+import { synthesizeUltronVoice } from './api';
 
 const PREFS: SpeechPrefs = {
   provider: 'piper',
@@ -85,5 +86,14 @@ describe('speech controller pause during decode', () => {
     sources[0].onended?.();
     await speaking;
     expect(useSpeechStore.getState().status).toBe('idle');
+  });
+
+  it('reuses only the fixed acknowledgement and invalidates it for a different voice', () => {
+    const prefs = { ...PREFS, provider: 'kokoro' as const, kokoroVoice: 'am_michael' };
+    vi.mocked(synthesizeUltronVoice).mockClear();
+    warmAcknowledgement(prefs);
+    warmAcknowledgement(prefs);
+    warmAcknowledgement({ ...prefs, kokoroVoice: 'am_fenrir' });
+    expect(synthesizeUltronVoice).toHaveBeenCalledTimes(2);
   });
 });

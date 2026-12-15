@@ -35,7 +35,7 @@ export interface OrchestratorSession {
   loading: boolean;
   sending: boolean;
   error: string | null;
-  sendMessage: (text: string) => Promise<SendMessageResult | null>;
+  sendMessage: (text: string, speech?: boolean) => Promise<SendMessageResult | null>;
   newConversation: () => Promise<void>;
   refresh: () => Promise<void>;
   clearError: () => void;
@@ -281,7 +281,7 @@ export function useOrchestratorSession(pollMs = 1500): OrchestratorSession {
     });
   }, [acks, serverMessages]);
 
-  const sendMessage = useCallback(async (text: string) => {
+  const sendMessage = useCallback(async (text: string, speech = false) => {
     const trimmed = text.trim();
     if (!trimmed) return null;
     let id = conversationRef.current;
@@ -305,7 +305,7 @@ export function useOrchestratorSession(pollMs = 1500): OrchestratorSession {
       seq: 0,
       role: 'user',
       content: trimmed,
-      modality: 'typed',
+      modality: speech ? 'speech' : 'typed',
       state: 'received',
       optimistic: true,
       created_at: Date.now() / 1000,
@@ -314,11 +314,12 @@ export function useOrchestratorSession(pollMs = 1500): OrchestratorSession {
     setSending(true);
     setError(null);
     try {
-      const result = await orchestratorApi.sendMessage(id, {
-        text: trimmed,
-        message_id: messageId,
-        source: 'web',
-      });
+      const result = speech
+        ? await orchestratorApi.sendSpeech(id, trimmed, messageId)
+        : await orchestratorApi.sendMessage(id, {
+            text: trimmed, message_id: messageId, source: 'web',
+          });
+      if ('reason' in result) throw new Error(result.reason);
       if (conversationRef.current !== id) return result;
       const assistant = result.data?.assistant_message;
       if (assistant) {
@@ -350,6 +351,7 @@ export function useOrchestratorSession(pollMs = 1500): OrchestratorSession {
       setOptimistic((current) =>
         current.filter((message) => message.message_id !== messageId),
       );
+      if (speech) throw err;
       return null;
     } finally {
       setSending(false);

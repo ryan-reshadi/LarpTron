@@ -86,6 +86,43 @@ def test_provider_must_be_local():
         local_voice.settings_from_request(provider="openai_tts")
 
 
+def test_corrupt_onnx_assets_fail_locally_with_repair_command(monkeypatch, tmp_path):
+    from ultron.speech import kokoro_assets
+
+    monkeypatch.setattr(kokoro_assets, "model_dir", lambda: tmp_path)
+    (tmp_path / kokoro_assets.MODEL).write_bytes(b"truncated model")
+    with pytest.raises(local_voice.VoiceUnavailable, match="kokoro_assets"):
+        local_voice.synthesize(
+            "Hello.", VoiceSettings(provider="kokoro", voice="am_michael")
+        )
+
+
+@pytest.mark.parametrize(
+    ("voice", "locale"), [("am_michael", "en-us"), ("bm_george", "en-gb")]
+)
+def test_onnx_voice_locale_speed_and_wav_contract(monkeypatch, tmp_path, voice, locale):
+    from ultron.speech import kokoro_assets, kokoro_tts
+
+    class Engine:
+        voices = {voice}
+
+        def create(self, text, **kwargs):
+            assert text == "Ready."
+            assert kwargs == {"voice": voice, "lang": locale, "speed": 1.1}
+            return np.zeros(2400, dtype=np.float32), 24000
+
+    monkeypatch.setattr(kokoro_assets, "model_dir", lambda: tmp_path)
+    monkeypatch.setattr(kokoro_assets, "ready", lambda: True)
+    monkeypatch.setattr(kokoro_tts, "_onnx_engine", lambda directory: Engine())
+    backend = kokoro_tts.KokoroTTSBackend()
+    result = backend.synthesize("Ready.", voice_id=voice, speed=1.1)
+    assert result.audio.startswith(b"RIFF")
+    assert result.sample_rate == 24000
+    assert result.duration_seconds == 0.1
+    with pytest.raises(ValueError, match="Unknown English Kokoro voice"):
+        backend.synthesize("Ready.", voice_id="am_missing")
+
+
 def test_request_merges_onto_environment_defaults(monkeypatch, tmp_path):
     _fake_voice(tmp_path, "en_GB-test-medium")
     monkeypatch.setattr(local_voice, "model_dir", lambda: tmp_path)

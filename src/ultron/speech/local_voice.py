@@ -24,6 +24,7 @@ from typing import Any
 
 import numpy as np
 
+from ultron.speech import kokoro_assets
 from ultron.speech.voice_profile import (
     LOCAL_PROVIDERS,
     PROVIDER_LABELS,
@@ -117,12 +118,17 @@ def _kokoro_cache_dir() -> Path:
 
 
 def _kokoro_status() -> tuple[bool, str, str]:
+    if kokoro_assets.model_dir().is_dir():
+        if not kokoro_assets.ready():
+            return False, "Missing or corrupt Kokoro ONNX assets.", kokoro_assets.HINT
+        if not _module_available("kokoro_onnx"):
+            return False, "Kokoro ONNX runtime is missing.", kokoro_assets.HINT
+        return True, "", ""
     if not _module_available("kokoro"):
         return (
             False,
             "Kokoro is not installed.",
-            "Install it with: uv sync --extra voice (large: PyTorch, spaCy and the "
-            "82M model). Piper is smaller and faster on CPU.",
+            kokoro_assets.HINT,
         )
     if not _kokoro_cache_dir().is_dir():
         return (

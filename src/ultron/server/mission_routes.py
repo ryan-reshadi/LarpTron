@@ -122,7 +122,7 @@ def create_orchestrator_router(
     # -- diagnostics ----------------------------------------------------
     @router.get("/api/status")
     @router.get("/api/missions/status")
-    async def status() -> dict[str, Any]:
+    def status() -> dict[str, Any]:
         return _handle(lambda: service().status())
 
     @router.get("/api/providers")
@@ -132,7 +132,7 @@ def create_orchestrator_router(
 
     @router.get("/api/local-model")
     @router.get("/api/missions/local-model")
-    async def local_model(probe: bool = False) -> dict[str, Any]:
+    def local_model(probe: bool = False) -> dict[str, Any]:
         return _handle(
             lambda: service().local_interpretation_status(probe=probe)
         )
@@ -382,7 +382,10 @@ def create_orchestrator_router(
                 conversation_id, limit=500
             )
             return {
-                "conversation": conversation.to_dict(),
+                "conversation": {
+                    **conversation.to_dict(),
+                    "speech_muted": orchestrator.conversations.speech_muted(conversation_id),
+                },
                 "messages": [message.to_dict() for message in messages],
                 "work_items": [item.to_dict() for item in items],
                 "runs": [run.to_dict() for run in runs],
