@@ -51,8 +51,9 @@ class MagnitudeStub:
                 return self.replies.pop(0)
         return json.dumps(
             {
-                "intent": "noop",
+                "intent": "answer",
                 "operations": [],
+                "answer": "I don't have enough context to act on that.",
                 "clarification_required": False,
                 "clarification_question": None,
             }

@@ -162,13 +162,17 @@ def update_reply(task_id: str, version: int, **changes: Any) -> str:
 
 
 def review_reply(
-    verdict: str = "pass", findings: list[dict[str, Any]] | None = None
+    verdict: str = "pass",
+    findings: list[dict[str, Any]] | None = None,
+    executive_summary: str | None = None,
 ) -> str:
     return json_reply(
         {
             "verdict": verdict,
             "findings": findings or [],
             "summary": f"review {verdict}",
+            "executive_summary": executive_summary
+            or f"The change was reviewed and the verdict is {verdict}.",
         }
     )
 
@@ -235,6 +239,8 @@ class Harness:
             result["state"] = message.state
             result["task_id"] = message.task_ids[0] if message.task_ids else ""
             result["mission_id"] = message.mission_ids[0] if message.mission_ids else ""
+            result["work_item_id"] = result["task_id"]
+            result["run_id"] = result["mission_id"]
         result["reply"] = self.orchestrator.conversations.last_reply(conversation_id)
         return result
 

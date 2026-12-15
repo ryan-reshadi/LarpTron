@@ -119,7 +119,9 @@ class Orchestrator:
             default_timeout=config.session_timeout,
         )
         self.workspaces = workspaces or WorkspaceManager(
-            config.workspace_root, protected_paths=config.protected_paths
+            config.workspace_root,
+            protected_paths=config.protected_paths,
+            allowed_root=config.project_root,
         )
         self.projects = projects or ProjectRepositories(
             staging_root=str(Path(tempfile.gettempdir()) / "openultron-cim")
@@ -424,6 +426,161 @@ class Orchestrator:
             ],
             "audit": self.store.list_audit(mission_id=mission_id, limit=100),
         }
+
+    # -- work items -----------------------------------------------------
+    def create_work_item(
+        self,
+        title: str,
+        *,
+        description: str = "",
+        conversation_id: str = "",
+        runnable: bool = False,
+        due_at: str = "",
+        timezone: str = "",
+        priority: int = 0,
+        acceptance_criteria: list[str] | None = None,
+        dependencies: list[str] | None = None,
+        risk: str = "low",
+        permissions: list[str] | None = None,
+        project_path: str = "",
+    ) -> dict[str, Any]:
+        if not conversation_id:
+            conversation_id = self.start_conversation(
+                title[:80], project_path
+            )["conversation_id"]
+        proposal = parse_proposal(
+            {
+                "operation": "create_work_item",
+                "work_item": {
+                    "title": title,
+                    "runnable": bool(runnable),
+                    "description": description,
+                    "due_at": due_at,
+                    "timezone": timezone,
+                    "priority": priority,
+                    "acceptance_criteria": list(acceptance_criteria or []),
+                    "dependencies": list(dependencies or []),
+                    "risk": risk,
+                    "permissions": list(permissions or []),
+                    "project_path": project_path,
+                },
+            }
+        )
+        applied = self.applier.apply(
+            proposal, conversation_id=conversation_id, message_id=""
+        )
+        detail = self.work_item_detail(applied.work_item_id)
+        detail["reply"] = applied.reply
+        detail["run_id"] = applied.run_id
+        return detail
+
+    def update_work_item(
+        self,
+        work_item_id: str,
+        changes: dict[str, Any],
+        *,
+        expected_version: int | None = None,
+    ) -> dict[str, Any]:
+        item = self.store.require_work_item(work_item_id)
+        if expected_version is None:
+            expected_version = item.version
+        proposal = parse_proposal(
+            {
+                "operation": "update_work_item",
+                "target_work_item_id": work_item_id,
+                "expected_version": int(expected_version),
+                "changes": dict(changes),
+            }
+        )
+        applied = self.applier.apply(
+            proposal, conversation_id=item.conversation_id, message_id=""
+        )
+        detail = self.work_item_detail(work_item_id)
+        detail["reply"] = applied.reply
+        detail["run_id"] = applied.run_id
+        return detail
+
+    def cancel_work_item(
+        self, work_item_id: str, reason: str = ""
+    ) -> dict[str, Any]:
+        item = self.store.require_work_item(work_item_id)
+        proposal = parse_proposal(
+            {
+                "operation": "cancel_work_item",
+                "target_work_item_id": work_item_id,
+                "reason": reason or "cancelled by the user",
+            }
+        )
+        applied = self.applier.apply(
+            proposal, conversation_id=item.conversation_id, message_id=""
+        )
+        detail = self.work_item_detail(work_item_id)
+        detail["reply"] = applied.reply
+        detail["run_id"] = applied.run_id
+        return detail
+
+    def start_work_item_run(self, work_item_id: str) -> dict[str, Any]:
+        item = self.store.require_work_item(work_item_id)
+        if not item.runnable:
+            raise OrchestratorError(
+                f"work item {work_item_id} is not runnable; mark it runnable first"
+            )
+        if item.state == "cancelled":
+            raise OrchestratorError(f"work item {work_item_id} is cancelled")
+        active = [
+            run
+            for run in self.store.list_missions(
+                work_item_id=work_item_id, limit=50
+            )
+            if run.state
+            not in {
+                "accepted",
+                "failed",
+                "cancelled",
+                "rejected",
+                "blocked_permission",
+            }
+        ]
+        if active:
+            return active[-1].to_dict()
+        mission, _needs_approval = self.applier._start_run_for_work_item(
+            item, message_id=""
+        )
+        return mission.to_dict()
+
+    def work_item_detail(self, work_item_id: str) -> dict[str, Any]:
+        item = self.store.require_work_item(work_item_id)
+        runs = self.store.list_missions(work_item_id=work_item_id, limit=100)
+        run_ids = {run.run_id for run in runs}
+        notifications: list[dict[str, Any]] = []
+        for run in runs:
+            notifications.extend(
+                self.store.list_notifications(mission_id=run.run_id, limit=20)
+            )
+        audit = [
+            event
+            for event in self.store.list_audit(
+                conversation_id=item.conversation_id, limit=300
+            )
+            if event.get("subject_id") == work_item_id
+            or event.get("mission_id") in run_ids
+            or (event.get("data") or {}).get("work_item_id") == work_item_id
+        ]
+        return {
+            "work_item": item.to_dict(),
+            "runs": [run.to_dict() for run in runs],
+            "notifications": notifications,
+            "audit": audit[-100:],
+        }
+
+    def run_detail(self, run_id: str) -> dict[str, Any]:
+        detail = self.mission_detail(run_id)
+        mission = detail["mission"]
+        work_item_id = mission.get("work_item_id") or ""
+        if work_item_id:
+            detail["work_item"] = self.store.get_work_item(work_item_id).to_dict() \
+                if self.store.get_work_item(work_item_id) else None
+        return detail
 
     # -- diagnostics ----------------------------------------------------
     def status(self) -> dict[str, Any]:

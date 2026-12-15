@@ -1,9 +1,10 @@
 """Voice in and out for the orchestrator.
 
-Speech is local. Audio never leaves the machine: `faster-whisper` transcribes
-here, the transcript enters the normal conversation pipeline, and an optional
-local TTS backend reads a reply back. Both halves are optional and report
-unavailability instead of pretending to work.
+Speech is local. Audio and reply text never leave the machine:
+`faster-whisper` transcribes here, the transcript enters the normal
+conversation pipeline, and Piper or Kokoro reads a reply back. Cloud speech
+providers are refused even when a cloud API key or old opt-in is present. Both
+halves are optional and report unavailability instead of pretending to work.
 """
 
 from __future__ import annotations
@@ -36,76 +37,140 @@ class SpeechIO:
         self._speaker = speaker
         self._config = config
         self._stt_backend: Any = None
-        self._tts_backend: Any = None
+        self._stt_checked = False
+        self._tts_checked = False
+        self._tts_provider = ""
         self._stt_error = ""
         self._tts_error = ""
 
     # -- availability ---------------------------------------------------
     def status(self) -> dict[str, Any]:
+        stt_backend = None if self._transcriber is not None else self._local_stt()
+        self._local_tts()
         return {
             "stt": {
-                "available": self._transcriber is not None
-                or self._backend("stt") is not None,
-                "backend": self._backend_name("stt"),
+                "available": self._transcriber is not None or stt_backend is not None,
+                "backend": self._stt_backend_name(stt_backend),
                 "reason": self._stt_error,
                 "local": True,
             },
             "tts": {
-                "available": self._speaker is not None
-                or self._backend("tts") is not None,
-                "backend": self._backend_name("tts"),
+                "available": self._speaker is not None or bool(self._tts_provider),
+                "backend": self._tts_backend_name(),
                 "reason": self._tts_error,
                 "local": True,
             },
         }
 
-    def _backend_name(self, kind: str) -> str:
-        if kind == "stt":
-            if self._transcriber is not None:
-                return "injected"
-            backend = self._backend("stt")
-            return getattr(backend, "backend_id", "faster-whisper") if backend else ""
+    def _stt_backend_name(self, backend: Any = None) -> str:
+        if self._transcriber is not None:
+            return "injected"
+        backend = backend if backend is not None else self._stt_backend
+        if backend is None:
+            return ""
+        return str(getattr(backend, "backend_id", "") or "faster-whisper")
+
+    def _tts_backend_name(self) -> str:
         if self._speaker is not None:
             return "injected"
-        backend = self._backend("tts")
-        return getattr(backend, "backend_id", "kokoro") if backend else ""
+        return self._tts_provider
 
-    def _backend(self, kind: str) -> Any:
-        """Resolve one backend lazily; cache the error when it is missing."""
-        if kind == "stt" and self._stt_backend is not None:
+    def _local_stt(self) -> Any:
+        """Resolve the local faster-whisper backend only; never cloud STT."""
+        if self._stt_checked:
             return self._stt_backend
-        if kind == "tts" and self._tts_backend is not None:
-            return self._tts_backend
+        self._stt_checked = True
         try:
-            if kind == "stt":
-                from ultron.core.config import load_config
-                from ultron.speech._discovery import get_speech_backend
-
-                backend = get_speech_backend(load_config())
-                self._stt_backend = backend
-                if backend is None:
-                    self._stt_error = (
-                        "no local speech-to-text backend is available; install "
-                        "faster-whisper"
-                    )
-                return backend
             from ultron.core.config import load_config
-            from ultron.speech._tts_discovery import get_tts_backend
 
-            backend = get_tts_backend()
-            self._tts_backend = backend
-            if backend is None:
-                self._tts_error = (
-                    "no local text-to-speech backend is available; install piper "
-                    "or kokoro"
+            config = load_config()
+            speech_cfg = getattr(config, "speech", None)
+            requested = str(getattr(speech_cfg, "backend", "auto") or "auto").lower()
+            if requested not in {
+                "auto",
+                "faster-whisper",
+                "faster_whisper",
+                "whisper",
+            }:
+                self._stt_error = (
+                    f"speech-to-text backend {requested!r} is disabled; only "
+                    "local faster-whisper is allowed"
                 )
+                return None
+            import ultron.speech.faster_whisper  # noqa: F401 - registers backend
+            from ultron.core.registry import SpeechRegistry
+
+            if not SpeechRegistry.contains("faster-whisper"):
+                self._stt_error = (
+                    "no local speech-to-text backend is available; install "
+                    "faster-whisper"
+                )
+                return None
+            backend_cls = SpeechRegistry.get("faster-whisper")
+            backend = backend_cls(
+                model_size=getattr(speech_cfg, "model", "base"),
+                device=getattr(speech_cfg, "device", "auto"),
+                compute_type=getattr(speech_cfg, "compute_type", "float16"),
+            )
+            if not backend.health():
+                reason = ""
+                if hasattr(backend, "last_error"):
+                    reason = str(backend.last_error() or "")
+                self._stt_error = (
+                    "local faster-whisper is unavailable"
+                    + (f": {reason}" if reason else "; install faster-whisper")
+                )
+                return None
+            self._stt_backend = backend
+            self._stt_error = ""
             return backend
         except Exception as exc:  # noqa: BLE001 - availability must never raise
-            if kind == "stt":
-                self._stt_error = f"speech-to-text is unavailable: {exc}"
-            else:
-                self._tts_error = f"text-to-speech is unavailable: {exc}"
+            self._stt_error = f"speech-to-text is unavailable: {exc}"
             return None
+
+    def _local_tts(self) -> str:
+        """Resolve an installed local Piper/Kokoro provider, never cloud TTS."""
+        if self._tts_checked:
+            return self._tts_provider
+        self._tts_checked = True
+        try:
+            from ultron.speech import local_voice
+
+            info = local_voice.voice_info()
+            providers = {
+                str(entry.get("id")): entry
+                for entry in info.get("providers", [])
+                if isinstance(entry, dict)
+            }
+            preferred = str(
+                (info.get("default") or {}).get("provider")
+                or local_voice.DEFAULT_PROVIDER
+            )
+            if providers.get(preferred, {}).get("available"):
+                self._tts_provider = preferred
+            else:
+                self._tts_provider = next(
+                    (
+                        provider_id
+                        for provider_id, entry in providers.items()
+                        if entry.get("available")
+                    ),
+                    "",
+                )
+            if self._tts_provider:
+                self._tts_error = ""
+            else:
+                reason = str(
+                    providers.get(preferred, {}).get("reason") or ""
+                ).strip()
+                self._tts_error = reason or (
+                    "no local text-to-speech backend is available; install "
+                    "piper or kokoro"
+                )
+        except Exception as exc:  # noqa: BLE001 - availability must never raise
+            self._tts_provider = ""
+            self._tts_error = f"text-to-speech is unavailable: {exc}"
+        return self._tts_provider
 
     # -- speech to text -------------------------------------------------
     def transcribe(self, audio: bytes, *, format: str = "wav") -> dict[str, Any]:
@@ -115,7 +180,7 @@ class SpeechIO:
         if self._transcriber is not None:
             result = self._transcriber(audio, format)
         else:
-            backend = self._backend("stt")
+            backend = self._local_stt()
             if backend is None:
                 raise SpeechUnavailable(
                     self._stt_error or "speech-to-text is unavailable"
@@ -137,7 +202,7 @@ class SpeechIO:
             "text": text[:32000],
             "language": str(result.get("language") or ""),
             "duration_seconds": float(result.get("duration_seconds") or 0.0),
-            "backend": self._backend_name("stt"),
+            "backend": self._stt_backend_name(),
         }
 
     # -- text to speech -------------------------------------------------
@@ -147,29 +212,38 @@ class SpeechIO:
             raise SpeechUnavailable("there is no text to speak")
         if self._speaker is not None:
             return self._speaker(text, voice_id)
-        backend = self._backend("tts")
-        if backend is None:
-            raise SpeechUnavailable(self._tts_error or "text-to-speech is unavailable")
+        provider = self._local_tts()
+        if not provider:
+            raise SpeechUnavailable(
+                self._tts_error or "text-to-speech is unavailable"
+            )
         try:
-            result = backend.synthesize(text[:4000], voice_id=voice_id)
+            from ultron.speech import local_voice
+            from ultron.speech.voice_profile import wav_bytes
+
+            payload = text[:4000]
+            settings = local_voice.settings_from_request(
+                provider=provider,
+                voice=voice_id or None,
+            )
+            audio, sr = local_voice.synthesize(payload, settings)
+            data = wav_bytes(audio, sr)
         except Exception as exc:  # noqa: BLE001 - report the reason
             raise SpeechUnavailable(f"synthesis failed: {exc}") from exc
-        audio = getattr(result, "audio", b"")
-        if not audio:
+        if not data:
             raise SpeechUnavailable("the speech backend returned no audio")
-        suffix = str(getattr(result, "format", "mp3") or "mp3")
         handle = tempfile.NamedTemporaryFile(
-            prefix="ultron-speech-", suffix=f".{suffix}", delete=False
+            prefix="ultron-speech-", suffix=".wav", delete=False
         )
         try:
-            handle.write(audio)
+            handle.write(data)
         finally:
             handle.close()
         return {
             "path": str(Path(handle.name)),
-            "format": suffix,
-            "backend": self._backend_name("tts"),
-            "duration_seconds": float(getattr(result, "duration_seconds", 0.0) or 0.0),
+            "format": "wav",
+            "backend": provider,
+            "duration_seconds": float(len(audio) / sr) if sr else 0.0,
         }
 
 

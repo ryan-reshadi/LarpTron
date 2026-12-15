@@ -40,6 +40,7 @@ logger = logging.getLogger(__name__)
 
 MAX_MESSAGE_CHARS = 20000
 PROVIDER_BACKOFF_SECONDS = 60.0
+IMMEDIATE_ACKNOWLEDGEMENT = "Working on it, I'll get back to you in a second."
 
 
 @dataclass
@@ -51,15 +52,27 @@ class SubmissionResult:
     queued: bool = False
     task_id: str = ""
     mission_id: str = ""
+    acknowledgement: str = ""
     data: dict[str, Any] | None = None
+
+    @property
+    def work_item_id(self) -> str:
+        return self.task_id
+
+    @property
+    def run_id(self) -> str:
+        return self.mission_id
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "message": self.message.to_dict(),
             "state": self.state,
             "reply": self.reply,
+            "acknowledgement": self.acknowledgement,
             "request_id": self.request_id,
             "queued": self.queued,
+            "work_item_id": self.task_id,
+            "run_id": self.mission_id,
             "task_id": self.task_id,
             "mission_id": self.mission_id,
             "data": dict(self.data or {}),
@@ -136,14 +149,16 @@ class ConversationManager:
         message_id = message_id or new_id("msg")
         existing = self.store.get_message(message_id)
         if existing is not None:
+            is_pending = existing.state == MessageState.INTERPRETATION_PENDING.value
             return SubmissionResult(
                 message=existing,
                 state=existing.state,
                 reply="",
                 request_id=existing.request_id,
-                queued=existing.state == MessageState.INTERPRETATION_PENDING.value,
+                queued=is_pending,
                 task_id=existing.task_ids[0] if existing.task_ids else "",
                 mission_id=existing.mission_ids[0] if existing.mission_ids else "",
+                acknowledgement=IMMEDIATE_ACKNOWLEDGEMENT if is_pending else "",
             )
         raw = str(text or "")
         source_name = str(source or "").strip().lower()
@@ -259,6 +274,7 @@ class ConversationManager:
             state="interpretation_pending",
             request_id=request_id,
             queued=True,
+            acknowledgement=IMMEDIATE_ACKNOWLEDGEMENT,
         )
 
     def submit_speech(
@@ -662,8 +678,12 @@ class ConversationManager:
             "outcome": outcome.outcome,
             "operation": outcome.intent,
             "operations": list(outcome.operations),
+            "work_item_id": task_ids[0] if task_ids else "",
+            "run_id": mission_ids[0] if mission_ids else "",
             "task_id": task_ids[0] if task_ids else "",
             "mission_id": mission_ids[0] if mission_ids else "",
+            "work_item_ids": task_ids,
+            "run_ids": mission_ids,
             "task_ids": task_ids,
             "mission_ids": mission_ids,
             "reply_message": assistant.message_id,
@@ -761,6 +781,12 @@ class ConversationManager:
             "conversation": conversation.to_dict(),
             "messages": len(messages),
             "pending_interpretations": len(pending),
+            "work_items": len(
+                self.store.list_work_items(conversation_id=conversation_id, limit=200)
+            ),
+            "runs": len(
+                self.store.list_runs(conversation_id=conversation_id, limit=200)
+            ),
             "tasks": len(
                 self.store.list_tasks(conversation_id=conversation_id, limit=200)
             ),

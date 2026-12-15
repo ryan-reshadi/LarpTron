@@ -23,6 +23,7 @@ from tests.orchestrator.local_helpers import (
     close_local,
     interp,
     make_local,
+    op_create_work_item,
 )
 from ultron.orchestrator import Orchestrator
 from ultron.orchestrator.models import MissionState
@@ -219,6 +220,9 @@ class TestCompletionPacketsAndNotifications:
         assert packet["mission_state"] == "accepted"
         assert packet["title"] == "Add a greeting file"
         assert "completed" in packet["summary"].lower()
+        assert packet["executive_summary"] == (
+            "The change was reviewed and the verdict is pass."
+        )
         details = {item["key"]: item for item in packet["details"]}
         assert {"change", "tests", "review", "tasks"} <= set(details)
         assert "greet.txt" in details["change"]["content"]
@@ -237,6 +241,8 @@ class TestCompletionPacketsAndNotifications:
         assert note["status"] == "completed"
         assert note["read"] is False
         assert "finished" in note["body"].lower()
+        assert packet["executive_summary"] in note["body"]
+        assert note["data"]["executive_summary"] == packet["executive_summary"]
         assert mission_id not in note["body"]
         assert len(note["body"]) <= 300
         assert note["data"]["job_id"] == mission_id
@@ -961,22 +967,22 @@ class TestRetainedFollowUps:
         harness, fake = make_local(tmp_path, project)
         try:
             harness.set_implementer(_write_file(harness, "local.txt"))
+            harness.set_supervisor(
+                mission_reply("Add a local file", ["Add local.txt"])
+            )
             harness.set_reviewer(review_reply("pass"))
             conversation = harness.orchestrator.start_conversation(
                 "local-notify", str(project.path)
             )["conversation_id"]
             fake.replies = [
                 interp(
-                    "create_mission",
+                    "create_work_item",
                     [
-                        {
-                            "operation": "create_mission",
-                            "mission": {
-                                "goal": "Add a local file",
-                                "plan": ["Add local.txt"],
-                                "acceptance_criteria": ["local.txt exists"],
-                            },
-                        }
+                        op_create_work_item(
+                            "Add a local file",
+                            runnable=True,
+                            acceptance_criteria=["local.txt exists"],
+                        )
                     ],
                 )
             ]

@@ -386,6 +386,9 @@ LANE_BASE_PRIORITY: dict[Lane, int] = {
 
 
 class ProposalOperation(str, Enum):
+    CREATE_WORK_ITEM = "create_work_item"
+    UPDATE_WORK_ITEM = "update_work_item"
+    CANCEL_WORK_ITEM = "cancel_work_item"
     CREATE_TASK = "create_task"
     UPDATE_TASK = "update_task"
     CANCEL_TASK = "cancel_task"
@@ -458,6 +461,14 @@ class Message:
     created_at: float = 0.0
     updated_at: float = 0.0
 
+    @property
+    def work_item_ids(self) -> list[str]:
+        return list(self.task_ids)
+
+    @property
+    def run_ids(self) -> list[str]:
+        return list(self.mission_ids)
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "message_id": self.message_id,
@@ -469,6 +480,8 @@ class Message:
             "state": self.state,
             "request_id": self.request_id,
             "reply_to": self.reply_to,
+            "work_item_ids": list(self.task_ids),
+            "run_ids": list(self.mission_ids),
             "task_ids": list(self.task_ids),
             "mission_ids": list(self.mission_ids),
             "error": self.error,
@@ -522,8 +535,70 @@ class Task:
 
 
 @dataclass
+class WorkItem:
+    """One unified tracked item. Only runnable items start Agent Runs."""
+
+    work_item_id: str
+    conversation_id: str = ""
+    title: str = ""
+    description: str = ""
+    runnable: bool = False
+    state: str = TaskState.OPEN.value
+    due_at: str = ""
+    timezone: str = ""
+    priority: int = 0
+    dependencies: list[str] = field(default_factory=list)
+    acceptance_criteria: list[str] = field(default_factory=list)
+    risk: str = "low"
+    permissions: list[str] = field(default_factory=list)
+    project_path: str = ""
+    version: int = 1
+    origin_message_id: str = ""
+    latest_run_id: str = ""
+    created_at: float = 0.0
+    updated_at: float = 0.0
+
+    @property
+    def task_id(self) -> str:
+        """Compatibility alias for older callers that still read task_id."""
+        return self.work_item_id
+
+    @property
+    def mission_id(self) -> str:
+        return self.latest_run_id
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "work_item_id": self.work_item_id,
+            "work_item": self.work_item_id,
+            "task_id": self.work_item_id,
+            "conversation_id": self.conversation_id,
+            "title": self.title,
+            "description": self.description,
+            "runnable": bool(self.runnable),
+            "state": self.state,
+            "due_at": self.due_at,
+            "timezone": self.timezone,
+            "priority": self.priority,
+            "dependencies": list(self.dependencies),
+            "acceptance_criteria": list(self.acceptance_criteria),
+            "risk": self.risk,
+            "permissions": list(self.permissions),
+            "project_path": self.project_path,
+            "version": self.version,
+            "origin_message_id": self.origin_message_id,
+            "latest_run_id": self.latest_run_id,
+            "mission_id": self.latest_run_id,
+            "created_at": self.created_at,
+            "updated_at": self.updated_at,
+        }
+
+
+@dataclass
 class Mission:
     mission_id: str
+    work_item_id: str = ""
+    sequence: int = 1
     conversation_id: str = ""
     project_path: str = ""
     goal: str = ""
@@ -542,9 +617,17 @@ class Mission:
     created_at: float = 0.0
     updated_at: float = 0.0
 
+    @property
+    def run_id(self) -> str:
+        """Public Agent Run id; mission_id remains an internal alias."""
+        return self.mission_id
+
     def to_dict(self) -> dict[str, Any]:
         return {
+            "run_id": self.mission_id,
             "mission_id": self.mission_id,
+            "work_item_id": self.work_item_id,
+            "sequence": self.sequence,
             "conversation_id": self.conversation_id,
             "project_path": self.project_path,
             "goal": self.goal,
@@ -569,6 +652,9 @@ class Mission:
         return MissionState(self.state) in MISSION_TERMINAL
 
 
+AgentRun = Mission
+
+
 @dataclass
 class AgentSession:
     session_id: str
@@ -589,6 +675,7 @@ class AgentSession:
         return {
             "session_id": self.session_id,
             "role": self.role,
+            "run_id": self.mission_id,
             "mission_id": self.mission_id,
             "runtime": self.runtime,
             "provider": self.provider,
@@ -624,6 +711,7 @@ class ProjectChange:
     def to_dict(self) -> dict[str, Any]:
         return {
             "change_id": self.change_id,
+            "run_id": self.mission_id,
             "mission_id": self.mission_id,
             "task_id": self.task_id,
             "workspace_id": self.workspace_id,
@@ -661,6 +749,7 @@ class QueueItem:
             "lane": self.lane,
             "kind": self.kind,
             "priority": self.priority,
+            "run_id": self.mission_id,
             "mission_id": self.mission_id,
             "task_id": self.task_id,
             "status": self.status,
@@ -678,6 +767,7 @@ def as_mapping(value: Any) -> Mapping[str, Any]:
 
 
 __all__ = [
+    "AgentRun",
     "AgentSession",
     "ChangeState",
     "Conversation",
@@ -709,6 +799,7 @@ __all__ = [
     "TASK_TRANSITIONS",
     "Task",
     "TaskState",
+    "WorkItem",
     "as_mapping",
     "ensure_message_move",
     "ensure_mission_move",

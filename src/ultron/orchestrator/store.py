@@ -1,13 +1,15 @@
-"""Durable store for OpenUltron conversations, tasks, missions and audit.
+"""Durable store for OpenUltron conversations, Work Items, Agent Runs and audit.
 
 One SQLite file, written in WAL mode, with version-guarded updates and an
-append-only audit log. The store is deterministic: it never calls a model and
-never guesses a state. Every illegal transition raises instead of writing.
+append-only audit log. Work Items are the unified tracked record; an Agent Run
+is one execution of a runnable Work Item. Internal plan steps stay in the
+``tasks`` table and are never exposed as Work Items.
 """
 
 from __future__ import annotations
 
 import json
+import shutil
 import sqlite3
 import threading
 import time
@@ -30,13 +32,14 @@ from ultron.orchestrator.models import (
     StaleVersion,
     Task,
     TaskState,
+    WorkItem,
     ensure_message_move,
     ensure_mission_move,
     ensure_task_move,
     new_id,
 )
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 DEFAULT_PAGE = 100
 MAX_PAGE = 500
 
@@ -82,6 +85,29 @@ _SCHEMA = (
     )
     """,
     """
+    CREATE TABLE IF NOT EXISTS work_items (
+        work_item_id        TEXT PRIMARY KEY,
+        conversation_id     TEXT NOT NULL DEFAULT '',
+        title               TEXT NOT NULL,
+        description         TEXT NOT NULL DEFAULT '',
+        runnable            INTEGER NOT NULL DEFAULT 0,
+        state               TEXT NOT NULL DEFAULT 'open',
+        due_at              TEXT NOT NULL DEFAULT '',
+        timezone            TEXT NOT NULL DEFAULT '',
+        priority            INTEGER NOT NULL DEFAULT 0,
+        dependencies        TEXT NOT NULL DEFAULT '[]',
+        acceptance_criteria TEXT NOT NULL DEFAULT '[]',
+        risk                TEXT NOT NULL DEFAULT 'low',
+        permissions         TEXT NOT NULL DEFAULT '[]',
+        project_path        TEXT NOT NULL DEFAULT '',
+        version             INTEGER NOT NULL DEFAULT 1,
+        origin_message_id   TEXT NOT NULL DEFAULT '',
+        latest_run_id       TEXT NOT NULL DEFAULT '',
+        created_at          REAL NOT NULL,
+        updated_at          REAL NOT NULL
+    )
+    """,
+    """
     CREATE TABLE IF NOT EXISTS tasks (
         task_id             TEXT PRIMARY KEY,
         conversation_id     TEXT NOT NULL DEFAULT '',
@@ -104,8 +130,10 @@ _SCHEMA = (
     )
     """,
     """
-    CREATE TABLE IF NOT EXISTS missions (
-        mission_id          TEXT PRIMARY KEY,
+    CREATE TABLE IF NOT EXISTS agent_runs (
+        run_id              TEXT PRIMARY KEY,
+        work_item_id        TEXT NOT NULL DEFAULT '',
+        sequence            INTEGER NOT NULL DEFAULT 1,
         conversation_id     TEXT NOT NULL DEFAULT '',
         project_path        TEXT NOT NULL DEFAULT '',
         goal                TEXT NOT NULL,
@@ -203,17 +231,6 @@ _SCHEMA = (
     )
     """,
     """
-    CREATE TABLE IF NOT EXISTS provider_authorizations (
-        id          INTEGER PRIMARY KEY AUTOINCREMENT,
-        provider    TEXT NOT NULL,
-        model       TEXT NOT NULL DEFAULT '*',
-        budget      TEXT NOT NULL DEFAULT '',
-        authorized  INTEGER NOT NULL DEFAULT 1,
-        actor       TEXT NOT NULL DEFAULT 'user',
-        created_at  REAL NOT NULL
-    )
-    """,
-    """
     CREATE TABLE IF NOT EXISTS preferences (
         conversation_id TEXT NOT NULL,
         key             TEXT NOT NULL,
@@ -235,6 +252,7 @@ _SCHEMA = (
         notification_id TEXT PRIMARY KEY,
         conversation_id TEXT NOT NULL DEFAULT '',
         mission_id      TEXT NOT NULL DEFAULT '',
+        work_item_id    TEXT NOT NULL DEFAULT '',
         status          TEXT NOT NULL DEFAULT '',
         title           TEXT NOT NULL DEFAULT '',
         summary         TEXT NOT NULL DEFAULT '',
@@ -250,9 +268,15 @@ _SCHEMA = (
 _INDEXES = (
     "CREATE INDEX IF NOT EXISTS idx_messages_conv ON messages (conversation_id, seq)",
     "CREATE INDEX IF NOT EXISTS idx_messages_state ON messages (state)",
+    "CREATE INDEX IF NOT EXISTS idx_work_items_conv "
+    "ON work_items (conversation_id, state)",
+    "CREATE INDEX IF NOT EXISTS idx_work_items_runnable "
+    "ON work_items (runnable, state)",
     "CREATE INDEX IF NOT EXISTS idx_tasks_conv ON tasks (conversation_id, state)",
     "CREATE INDEX IF NOT EXISTS idx_tasks_mission ON tasks (mission_id)",
-    "CREATE INDEX IF NOT EXISTS idx_missions_state ON missions (state, priority)",
+    "CREATE INDEX IF NOT EXISTS idx_runs_state ON agent_runs (state, priority)",
+    "CREATE INDEX IF NOT EXISTS idx_runs_work_item "
+    "ON agent_runs (work_item_id, sequence)",
     "CREATE INDEX IF NOT EXISTS idx_sessions_mission ON sessions (mission_id, role)",
     "CREATE INDEX IF NOT EXISTS idx_audit_subject ON audit_events "
     "(subject_type, subject_id, id)",
@@ -307,12 +331,74 @@ class OrchestratorStore:
             self._migrate()
 
     # -- lifecycle ------------------------------------------------------
+    def _table_exists(self, name: str) -> bool:
+        assert self._conn is not None
+        row = self._conn.execute(
+            "SELECT name FROM sqlite_master WHERE type='table' AND name=?",
+            (name,),
+        ).fetchone()
+        return row is not None
+
     def _migrate(self) -> None:
         assert self._conn is not None
+        legacy_missions = self._table_exists("missions")
+        legacy_tasks = self._table_exists("tasks")
+        if legacy_missions and self.path != ":memory:":
+            try:
+                backup = Path(self.path + ".pre-v3.bak")
+                if not backup.exists():
+                    shutil.copy2(self.path, backup)
+            except OSError:
+                pass
         for statement in _SCHEMA:
             self._conn.execute(statement)
         for statement in _INDEXES:
             self._conn.execute(statement)
+        notification_columns = {
+            row["name"]
+            for row in self._conn.execute("PRAGMA table_info(notifications)").fetchall()
+        }
+        if "work_item_id" not in notification_columns:
+            self._conn.execute(
+                "ALTER TABLE notifications ADD COLUMN work_item_id "
+                "TEXT NOT NULL DEFAULT ''"
+            )
+        if legacy_missions:
+            self._migrate_legacy_missions()
+        if legacy_tasks:
+            legacy_rows = self._conn.execute(
+                "SELECT * FROM tasks WHERE mission_id = ''"
+            ).fetchall()
+            for row in legacy_rows:
+                self._conn.execute(
+                    "INSERT OR IGNORE INTO work_items (work_item_id, "
+                    "conversation_id, title, description, runnable, state, "
+                    "due_at, timezone, priority, dependencies, "
+                    "acceptance_criteria, risk, permissions, project_path, "
+                    "version, origin_message_id, latest_run_id, created_at, "
+                    "updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (
+                        row["task_id"],
+                        row["conversation_id"],
+                        row["title"],
+                        row["description"],
+                        0,
+                        row["state"],
+                        row["due_at"],
+                        row["timezone"],
+                        int(row["priority"]),
+                        row["dependencies"],
+                        row["acceptance_criteria"],
+                        row["risk"],
+                        row["permissions"],
+                        "",
+                        int(row["version"]),
+                        row["origin_message_id"],
+                        "",
+                        float(row["created_at"]),
+                        float(row["updated_at"]),
+                    ),
+                )
         row = self._conn.execute(
             "SELECT MAX(version) AS version FROM schema_migrations"
         ).fetchone()
@@ -324,6 +410,101 @@ class OrchestratorStore:
                 (SCHEMA_VERSION, _now()),
             )
         self._conn.commit()
+
+    def _migrate_legacy_missions(self) -> None:
+        """Copy old mission rows into Work Items + Agent Runs without data loss."""
+        assert self._conn is not None
+        rows = self._conn.execute(
+            "SELECT * FROM missions ORDER BY created_at"
+        ).fetchall()
+        state_map = {
+            "accepted": "done",
+            "cancelled": "cancelled",
+            "rejected": "cancelled",
+            "failed": "blocked",
+            "blocked_provider_unavailable": "blocked",
+            "blocked_permission": "blocked",
+            "blocked_resource": "blocked",
+            "needs_clarification": "blocked",
+            "paused": "blocked",
+            "created": "open",
+            "awaiting_user_approval": "open",
+        }
+        for row in rows:
+            mission_id = str(row["mission_id"])
+            suffix = (
+                mission_id[len("mission-") :]
+                if mission_id.startswith("mission-")
+                else mission_id
+            )
+            work_item_id = "work-" + suffix
+            metadata = _loads(row["metadata"], {})
+            goal = str(row["goal"] or "")
+            state = state_map.get(str(row["state"]), "in_progress")
+            self._conn.execute(
+                "INSERT OR IGNORE INTO work_items (work_item_id, "
+                "conversation_id, title, description, runnable, state, "
+                "due_at, timezone, priority, dependencies, acceptance_criteria, "
+                "risk, permissions, project_path, version, origin_message_id, "
+                "latest_run_id, created_at, updated_at) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    work_item_id,
+                    row["conversation_id"],
+                    goal[:300],
+                    goal,
+                    1,
+                    state,
+                    "",
+                    "",
+                    int(row["priority"]),
+                    "[]",
+                    row["acceptance_criteria"],
+                    str(metadata.get("risk") or "low"),
+                    _json(metadata.get("permissions") or []),
+                    row["project_path"],
+                    1,
+                    str(metadata.get("origin_message_id") or ""),
+                    mission_id,
+                    float(row["created_at"]),
+                    float(row["updated_at"]),
+                ),
+            )
+            self._conn.execute(
+                "INSERT OR IGNORE INTO agent_runs (run_id, work_item_id, "
+                "sequence, conversation_id, project_path, goal, state, plan, "
+                "acceptance_criteria, priority, workspace_id, base_revision, "
+                "revision, attempts, blocked_reason, resume_state, result, "
+                "metadata, created_at, updated_at) "
+                "VALUES (?,?,1,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    mission_id,
+                    work_item_id,
+                    row["conversation_id"],
+                    row["project_path"],
+                    row["goal"],
+                    row["state"],
+                    row["plan"],
+                    row["acceptance_criteria"],
+                    int(row["priority"]),
+                    row["workspace_id"],
+                    row["base_revision"],
+                    int(row["revision"]),
+                    int(row["attempts"]),
+                    row["blocked_reason"],
+                    row["resume_state"],
+                    row["result"],
+                    row["metadata"],
+                    float(row["created_at"]),
+                    float(row["updated_at"]),
+                ),
+            )
+        self._conn.execute(
+            "UPDATE notifications SET work_item_id = COALESCE(("
+            "SELECT work_item_id FROM agent_runs "
+            "WHERE agent_runs.run_id = notifications.mission_id), '')"
+        )
+        self._conn.execute("DROP TABLE missions")
 
     def schema_version(self) -> int:
         with self._lock:
@@ -683,6 +864,302 @@ class OrchestratorStore:
             self._commit()
         return self.require_message(message_id)
 
+    # -- work items -----------------------------------------------------
+    def create_work_item(
+        self,
+        *,
+        title: str,
+        description: str = "",
+        conversation_id: str = "",
+        runnable: bool = False,
+        due_at: str = "",
+        timezone: str = "",
+        priority: int = 0,
+        dependencies: Iterable[str] = (),
+        acceptance_criteria: Iterable[str] = (),
+        risk: str = "low",
+        permissions: Iterable[str] = (),
+        project_path: str = "",
+        origin_message_id: str = "",
+        latest_run_id: str = "",
+        work_item_id: str | None = None,
+    ) -> WorkItem:
+        work_item = WorkItem(
+            work_item_id=work_item_id or new_id("work"),
+            conversation_id=conversation_id,
+            title=str(title)[:300],
+            description=str(description)[:20000],
+            runnable=bool(runnable),
+            state=TaskState.OPEN.value,
+            due_at=str(due_at or "")[:64],
+            timezone=str(timezone or "")[:64],
+            priority=max(0, min(int(priority), 100)),
+            dependencies=list(dependencies or []),
+            acceptance_criteria=[
+                str(item)[:1000] for item in acceptance_criteria or []
+            ],
+            risk=str(risk or "low")[:32],
+            permissions=[str(item)[:64] for item in permissions or []],
+            project_path=str(project_path or "")[:2048],
+            version=1,
+            origin_message_id=origin_message_id,
+            latest_run_id=latest_run_id,
+            created_at=_now(),
+            updated_at=_now(),
+        )
+        with self._lock:
+            self._execute(
+                "INSERT INTO work_items (work_item_id, conversation_id, title, "
+                "description, runnable, state, due_at, timezone, priority, "
+                "dependencies, acceptance_criteria, risk, permissions, "
+                "project_path, version, origin_message_id, latest_run_id, "
+                "created_at, updated_at) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    work_item.work_item_id,
+                    work_item.conversation_id,
+                    work_item.title,
+                    work_item.description,
+                    1 if work_item.runnable else 0,
+                    work_item.state,
+                    work_item.due_at,
+                    work_item.timezone,
+                    work_item.priority,
+                    _json(work_item.dependencies),
+                    _json(work_item.acceptance_criteria),
+                    work_item.risk,
+                    _json(work_item.permissions),
+                    work_item.project_path,
+                    work_item.version,
+                    work_item.origin_message_id,
+                    work_item.latest_run_id,
+                    work_item.created_at,
+                    work_item.updated_at,
+                ),
+            )
+            self._commit()
+        return work_item
+
+    def _work_item_row(self, row: sqlite3.Row) -> WorkItem:
+        return WorkItem(
+            work_item_id=row["work_item_id"],
+            conversation_id=row["conversation_id"],
+            title=row["title"],
+            description=row["description"],
+            runnable=bool(row["runnable"]),
+            state=row["state"],
+            due_at=row["due_at"],
+            timezone=row["timezone"],
+            priority=int(row["priority"]),
+            dependencies=_loads(row["dependencies"], []),
+            acceptance_criteria=_loads(row["acceptance_criteria"], []),
+            risk=row["risk"],
+            permissions=_loads(row["permissions"], []),
+            project_path=row["project_path"],
+            version=int(row["version"]),
+            origin_message_id=row["origin_message_id"],
+            latest_run_id=row["latest_run_id"],
+            created_at=float(row["created_at"]),
+            updated_at=float(row["updated_at"]),
+        )
+
+    def get_work_item(self, work_item_id: str) -> WorkItem | None:
+        with self._lock:
+            row = self._execute(
+                "SELECT * FROM work_items WHERE work_item_id = ?", (work_item_id,)
+            ).fetchone()
+        return self._work_item_row(row) if row else None
+
+    def require_work_item(self, work_item_id: str) -> WorkItem:
+        work_item = self.get_work_item(work_item_id)
+        if work_item is None:
+            raise NotFound(f"no work item {work_item_id}")
+        return work_item
+
+    def list_work_items(
+        self,
+        *,
+        conversation_id: str | None = None,
+        runnable: bool | None = None,
+        state: str | None = None,
+        states: Iterable[str] | None = None,
+        limit: int = 100,
+    ) -> list[WorkItem]:
+        limit = max(1, min(int(limit), MAX_PAGE))
+        clauses: list[str] = []
+        params: list[Any] = []
+        if conversation_id:
+            clauses.append("conversation_id = ?")
+            params.append(conversation_id)
+        if runnable is not None:
+            clauses.append("runnable = ?")
+            params.append(1 if runnable else 0)
+        if state:
+            clauses.append("state = ?")
+            params.append(state)
+        if states:
+            values = [str(item) for item in states]
+            clauses.append(f"state IN ({','.join('?' for _ in values)})")
+            params.extend(values)
+        sql = "SELECT * FROM work_items"
+        if clauses:
+            sql += " WHERE " + " AND ".join(clauses)
+        sql += " ORDER BY priority DESC, created_at ASC LIMIT ?"
+        params.append(limit)
+        with self._lock:
+            rows = self._execute(sql, params).fetchall()
+        return [self._work_item_row(row) for row in rows]
+
+    _WORK_ITEM_UPDATABLE = frozenset(
+        {
+            "title",
+            "description",
+            "runnable",
+            "state",
+            "due_at",
+            "timezone",
+            "priority",
+            "dependencies",
+            "acceptance_criteria",
+            "risk",
+            "permissions",
+            "project_path",
+            "latest_run_id",
+        }
+    )
+
+    def update_work_item(
+        self,
+        work_item_id: str,
+        changes: Mapping[str, Any],
+        *,
+        expected_version: int | None = None,
+    ) -> WorkItem:
+        unknown = set(changes) - self._WORK_ITEM_UPDATABLE
+        if unknown:
+            raise InvalidState(
+                f"work item fields cannot be changed: {sorted(unknown)}"
+            )
+        with self._lock:
+            current = self.require_work_item(work_item_id)
+            if expected_version is not None and current.version != expected_version:
+                raise StaleVersion(
+                    f"work item {work_item_id} is at version {current.version}, "
+                    f"not {expected_version}"
+                )
+            values: dict[str, Any] = {}
+            for name, value in changes.items():
+                if name == "state":
+                    ensure_task_move(TaskState(current.state), TaskState(value))
+                    values[name] = TaskState(value).value
+                elif name == "runnable":
+                    values[name] = 1 if value else 0
+                elif name == "priority":
+                    values[name] = max(0, min(int(value), 100))
+                elif name in {"dependencies", "acceptance_criteria", "permissions"}:
+                    values[name] = _json(list(value or []))
+                elif name in {"due_at", "timezone", "title", "description"}:
+                    limit = 300 if name == "title" else 20000
+                    values[name] = str(value or "")[:limit]
+                else:
+                    values[name] = value
+            values["version"] = current.version + 1
+            values["updated_at"] = _now()
+            assignments = ", ".join(f"{name}=?" for name in values)
+            self._execute(
+                f"UPDATE work_items SET {assignments} WHERE work_item_id=?",
+                [*values.values(), work_item_id],
+            )
+            self._commit()
+        return self.require_work_item(work_item_id)
+
+    def set_work_item_state(
+        self,
+        work_item_id: str,
+        state: str | TaskState,
+        *,
+        expected_version: int | None = None,
+    ) -> WorkItem:
+        target = TaskState(state) if not isinstance(state, TaskState) else state
+        return self.update_work_item(
+            work_item_id, {"state": target.value}, expected_version=expected_version
+        )
+
+    def _sync_work_item_state(
+        self, work_item_id: str, run_state: str, *, run_id: str = ""
+    ) -> None:
+        if not work_item_id:
+            return
+        try:
+            current = self.get_work_item(work_item_id)
+        except Exception:  # noqa: BLE001 - sync must not hide the run transition
+            return
+        if current is None or current.state == TaskState.CANCELLED.value:
+            # Cancelling a Work Item explicitly keeps it cancelled; a cancelled
+            # or rejected run alone leaves the item retryable.
+            return
+        mapped = {
+            MissionState.ACCEPTED.value: TaskState.DONE.value,
+            MissionState.CANCELLED.value: TaskState.OPEN.value,
+            MissionState.REJECTED.value: TaskState.OPEN.value,
+            MissionState.FAILED.value: TaskState.BLOCKED.value,
+            MissionState.PAUSED.value: TaskState.BLOCKED.value,
+            MissionState.BLOCKED_PROVIDER_UNAVAILABLE.value: TaskState.BLOCKED.value,
+            MissionState.BLOCKED_PERMISSION.value: TaskState.BLOCKED.value,
+            MissionState.BLOCKED_RESOURCE.value: TaskState.BLOCKED.value,
+            MissionState.NEEDS_CLARIFICATION.value: TaskState.BLOCKED.value,
+            MissionState.CREATED.value: TaskState.OPEN.value,
+            MissionState.AWAITING_USER_APPROVAL.value: TaskState.OPEN.value,
+        }.get(run_state, TaskState.IN_PROGRESS.value)
+        if current.state == mapped and (not run_id or current.latest_run_id == run_id):
+            return
+        with self._lock:
+            fields: dict[str, Any] = {
+                "state": mapped,
+                "version": current.version + 1,
+                "updated_at": _now(),
+            }
+            if run_id:
+                fields["latest_run_id"] = run_id
+            assignments = ", ".join(f"{name}=?" for name in fields)
+            self._execute(
+                f"UPDATE work_items SET {assignments} WHERE work_item_id=?",
+                [*fields.values(), work_item_id],
+            )
+            self._commit()
+
+    def list_runs(
+        self,
+        *,
+        work_item_id: str | None = None,
+        conversation_id: str | None = None,
+        state: str | None = None,
+        states: Iterable[str] | None = None,
+        limit: int = 100,
+    ) -> list[Mission]:
+        clauses: list[str] = []
+        params: list[Any] = []
+        for name, value in (
+            ("work_item_id", work_item_id),
+            ("conversation_id", conversation_id),
+            ("state", state),
+        ):
+            if value:
+                clauses.append(f"{name} = ?")
+                params.append(value)
+        if states:
+            values = [str(item) for item in states]
+            clauses.append(f"state IN ({','.join('?' for _ in values)})")
+            params.extend(values)
+        sql = "SELECT * FROM agent_runs"
+        if clauses:
+            sql += " WHERE " + " AND ".join(clauses)
+        sql += " ORDER BY created_at ASC LIMIT ?"
+        params.append(max(1, min(int(limit), MAX_PAGE)))
+        with self._lock:
+            rows = self._execute(sql, params).fetchall()
+        return [self._mission_row(row) for row in rows]
+
     # -- tasks ----------------------------------------------------------
     def create_task(
         self,
@@ -889,7 +1366,7 @@ class OrchestratorStore:
             task_id, {"state": target.value}, expected_version=expected_version
         )
 
-    # -- missions -------------------------------------------------------
+    # -- agent runs (historical mission API names stay compatible) ------
     def create_mission(
         self,
         *,
@@ -901,30 +1378,63 @@ class OrchestratorStore:
         priority: int = 0,
         metadata: Mapping[str, Any] | None = None,
         mission_id: str | None = None,
+        work_item_id: str = "",
+        sequence: int | None = None,
     ) -> Mission:
-        mission = Mission(
-            mission_id=mission_id or new_id("mission"),
-            conversation_id=conversation_id,
-            project_path=str(project_path or "")[:2048],
-            goal=str(goal)[:20000],
-            plan=[dict(step) for step in plan or []],
-            acceptance_criteria=[
-                str(item)[:1000] for item in acceptance_criteria or []
-            ],
-            priority=max(0, min(int(priority), 100)),
-            metadata=dict(metadata or {}),
-            created_at=_now(),
-            updated_at=_now(),
-        )
+        meta = dict(metadata or {})
+        if work_item_id:
+            work_item = self.require_work_item(work_item_id)
+        else:
+            goal_text = str(goal).strip()
+            first_line = goal_text.splitlines()[0] if goal_text else "Work item"
+            work_item = self.create_work_item(
+                title=first_line[:300],
+                description=str(goal),
+                conversation_id=conversation_id,
+                runnable=True,
+                acceptance_criteria=acceptance_criteria,
+                priority=priority,
+                risk=str(meta.get("risk") or "low"),
+                permissions=list(meta.get("permissions") or []),
+                project_path=str(project_path or ""),
+                origin_message_id=str(meta.get("origin_message_id") or ""),
+            )
         with self._lock:
+            if sequence is None:
+                row = self._execute(
+                    "SELECT COALESCE(MAX(sequence), 0) AS n FROM agent_runs "
+                    "WHERE work_item_id = ?",
+                    (work_item.work_item_id,),
+                ).fetchone()
+                sequence = int(row["n"] or 0) + 1
+            mission = Mission(
+                mission_id=mission_id or new_id("run"),
+                work_item_id=work_item.work_item_id,
+                sequence=int(sequence),
+                conversation_id=conversation_id,
+                project_path=str(project_path or work_item.project_path or "")[:2048],
+                goal=str(goal)[:20000],
+                plan=[dict(step) for step in plan or []],
+                acceptance_criteria=[
+                    str(item)[:1000] for item in acceptance_criteria or []
+                ]
+                or list(work_item.acceptance_criteria),
+                priority=max(0, min(int(priority or work_item.priority), 100)),
+                metadata=meta,
+                created_at=_now(),
+                updated_at=_now(),
+            )
             self._execute(
-                "INSERT INTO missions (mission_id, conversation_id, project_path, "
-                "goal, state, plan, acceptance_criteria, priority, workspace_id, "
-                "base_revision, revision, attempts, blocked_reason, resume_state, "
-                "result, metadata, created_at, updated_at) "
-                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                "INSERT INTO agent_runs (run_id, work_item_id, sequence, "
+                "conversation_id, project_path, goal, state, plan, "
+                "acceptance_criteria, priority, workspace_id, base_revision, "
+                "revision, attempts, blocked_reason, resume_state, result, "
+                "metadata, created_at, updated_at) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (
                     mission.mission_id,
+                    mission.work_item_id,
+                    mission.sequence,
                     mission.conversation_id,
                     mission.project_path,
                     mission.goal,
@@ -944,12 +1454,19 @@ class OrchestratorStore:
                     mission.updated_at,
                 ),
             )
+            self._execute(
+                "UPDATE work_items SET latest_run_id=?, updated_at=? "
+                "WHERE work_item_id=?",
+                (mission.mission_id, mission.updated_at, mission.work_item_id),
+            )
             self._commit()
         return mission
 
     def _mission_row(self, row: sqlite3.Row) -> Mission:
         return Mission(
-            mission_id=row["mission_id"],
+            mission_id=row["run_id"],
+            work_item_id=row["work_item_id"],
+            sequence=int(row["sequence"]),
             conversation_id=row["conversation_id"],
             project_path=row["project_path"],
             goal=row["goal"],
@@ -972,14 +1489,14 @@ class OrchestratorStore:
     def get_mission(self, mission_id: str) -> Mission | None:
         with self._lock:
             row = self._execute(
-                "SELECT * FROM missions WHERE mission_id = ?", (mission_id,)
+                "SELECT * FROM agent_runs WHERE run_id = ?", (mission_id,)
             ).fetchone()
         return self._mission_row(row) if row else None
 
     def require_mission(self, mission_id: str) -> Mission:
         mission = self.get_mission(mission_id)
         if mission is None:
-            raise NotFound(f"no mission {mission_id}")
+            raise NotFound(f"no agent run {mission_id}")
         return mission
 
     def list_missions(
@@ -988,6 +1505,7 @@ class OrchestratorStore:
         state: str | None = None,
         states: Iterable[str] | None = None,
         conversation_id: str | None = None,
+        work_item_id: str | None = None,
         limit: int = 100,
     ) -> list[Mission]:
         limit = max(1, min(int(limit), MAX_PAGE))
@@ -1003,7 +1521,10 @@ class OrchestratorStore:
         if conversation_id:
             clauses.append("conversation_id = ?")
             params.append(conversation_id)
-        sql = "SELECT * FROM missions"
+        if work_item_id:
+            clauses.append("work_item_id = ?")
+            params.append(work_item_id)
+        sql = "SELECT * FROM agent_runs"
         if clauses:
             sql += " WHERE " + " AND ".join(clauses)
         sql += " ORDER BY priority DESC, created_at ASC LIMIT ?"
@@ -1038,7 +1559,7 @@ class OrchestratorStore:
         expected_state: str | MissionState | None = None,
         **fields: Any,
     ) -> Mission:
-        """Move a mission forward. Illegal moves raise and change nothing."""
+        """Move an agent run forward. Illegal moves raise and change nothing."""
         goal = MissionState(target) if not isinstance(target, MissionState) else target
         with self._lock:
             mission = self.require_mission(mission_id)
@@ -1051,7 +1572,8 @@ class OrchestratorStore:
                 )
                 if current != expected:
                     raise StaleVersion(
-                        f"mission {mission_id} is {current.value}, not {expected.value}"
+                        f"agent run {mission_id} is {current.value}, "
+                        f"not {expected.value}"
                     )
             if current != goal:
                 ensure_mission_move(current, goal)
@@ -1075,7 +1597,7 @@ class OrchestratorStore:
             unknown = set(fields) - self._MISSION_UPDATABLE
             if unknown:
                 raise InvalidState(
-                    f"mission fields cannot be changed: {sorted(unknown)}"
+                    f"agent run fields cannot be changed: {sorted(unknown)}"
                 )
             values: dict[str, Any] = {"state": goal.value, "resume_state": resume}
             for name, value in fields.items():
@@ -1095,10 +1617,13 @@ class OrchestratorStore:
                 values.setdefault("blocked_reason", "")
             assignments = ", ".join(f"{name}=?" for name in values)
             self._execute(
-                f"UPDATE missions SET {assignments} WHERE mission_id=?",
+                f"UPDATE agent_runs SET {assignments} WHERE run_id=?",
                 [*values.values(), mission_id],
             )
             self._commit()
+            self._sync_work_item_state(
+                mission.work_item_id, goal.value, run_id=mission_id
+            )
         return self.require_mission(mission_id)
 
     def update_mission_fields(
@@ -1106,7 +1631,7 @@ class OrchestratorStore:
     ) -> Mission:
         unknown = set(changes) - self._MISSION_UPDATABLE
         if unknown:
-            raise InvalidState(f"mission fields cannot be changed: {sorted(unknown)}")
+            raise InvalidState(f"agent run fields cannot be changed: {sorted(unknown)}")
         with self._lock:
             mission = self.require_mission(mission_id)
             values: dict[str, Any] = {}
@@ -1121,10 +1646,22 @@ class OrchestratorStore:
             values["updated_at"] = _now()
             assignments = ", ".join(f"{name}=?" for name in values)
             self._execute(
-                f"UPDATE missions SET {assignments} WHERE mission_id=?",
+                f"UPDATE agent_runs SET {assignments} WHERE run_id=?",
                 [*values.values(), mission_id],
             )
             self._commit()
+            if "goal" in changes and mission.work_item_id:
+                self._execute(
+                    "UPDATE work_items SET title=?, description=?, updated_at=? "
+                    "WHERE work_item_id=?",
+                    (
+                        str(changes["goal"])[:300],
+                        str(changes["goal"])[:20000],
+                        _now(),
+                        mission.work_item_id,
+                    ),
+                )
+                self._commit()
         return self.require_mission(mission_id)
 
     # -- sessions -------------------------------------------------------
@@ -1728,40 +2265,6 @@ class OrchestratorStore:
             for row in rows
         ]
 
-    def record_paid_authorization(
-        self,
-        provider: str,
-        *,
-        model: str = "*",
-        budget: str = "",
-        actor: str = "user",
-        authorized: bool = True,
-    ) -> None:
-        with self._lock:
-            self._execute(
-                "INSERT INTO provider_authorizations (provider, model, budget, "
-                "authorized, actor, created_at) VALUES (?,?,?,?,?,?)",
-                (provider, model, budget, 1 if authorized else 0, actor, _now()),
-            )
-            self._commit()
-
-    def paid_authorizations(self) -> list[dict[str, Any]]:
-        with self._lock:
-            rows = self._execute(
-                "SELECT * FROM provider_authorizations ORDER BY id DESC"
-            ).fetchall()
-        return [
-            {
-                "provider": row["provider"],
-                "model": row["model"],
-                "budget": row["budget"],
-                "authorized": bool(row["authorized"]),
-                "actor": row["actor"],
-                "created_at": float(row["created_at"]),
-            }
-            for row in rows
-        ]
-
     # -- conversation preferences ---------------------------------------
     def set_preference(self, conversation_id: str, key: str, value: Any) -> None:
         with self._lock:
@@ -1794,10 +2297,21 @@ class OrchestratorStore:
 
     # -- notifications --------------------------------------------------
     def _notification_row(self, row: sqlite3.Row) -> dict[str, Any]:
+        run_id = row["mission_id"]
+        work_item_id = ""
+        for key in row.keys():
+            if key == "work_item_id":
+                work_item_id = row["work_item_id"]
+                break
+        if not work_item_id and run_id:
+            run = self.get_mission(run_id)
+            work_item_id = run.work_item_id if run is not None else ""
         return {
             "notification_id": row["notification_id"],
             "conversation_id": row["conversation_id"],
-            "mission_id": row["mission_id"],
+            "run_id": run_id,
+            "mission_id": run_id,
+            "work_item_id": work_item_id,
             "status": row["status"],
             "title": row["title"],
             "summary": row["summary"],
@@ -1814,6 +2328,7 @@ class OrchestratorStore:
         *,
         conversation_id: str = "",
         mission_id: str = "",
+        work_item_id: str = "",
         status: str = "",
         title: str = "",
         summary: str = "",
@@ -1825,14 +2340,20 @@ class OrchestratorStore:
             existing = self.get_notification(notification_id)
             if existing is not None:
                 return existing
+            if not work_item_id and mission_id:
+                run = self.get_mission(mission_id)
+                if run is not None:
+                    work_item_id = run.work_item_id
             self._execute(
                 "INSERT OR IGNORE INTO notifications (notification_id, "
-                "conversation_id, mission_id, status, title, summary, body, data, "
-                "read, read_at, created_at) VALUES (?,?,?,?,?,?,?,?,0,0,?)",
+                "conversation_id, mission_id, work_item_id, status, title, "
+                "summary, body, data, read, read_at, created_at) "
+                "VALUES (?,?,?,?,?,?,?,?,?,0,0,?)",
                 (
                     str(notification_id)[:200],
                     str(conversation_id)[:200],
                     str(mission_id)[:200],
+                    str(work_item_id)[:200],
                     str(status)[:64],
                     str(title)[:300],
                     str(summary)[:2000],
@@ -1857,6 +2378,7 @@ class OrchestratorStore:
         *,
         conversation_id: str | None = None,
         mission_id: str | None = None,
+        work_item_id: str | None = None,
         unread_only: bool = False,
         limit: int = 50,
     ) -> list[dict[str, Any]]:
@@ -1869,6 +2391,9 @@ class OrchestratorStore:
         if mission_id:
             clauses.append("mission_id = ?")
             params.append(mission_id)
+        if work_item_id:
+            clauses.append("work_item_id = ?")
+            params.append(work_item_id)
         if unread_only:
             clauses.append("read = 0")
         sql = "SELECT * FROM notifications"
@@ -1929,8 +2454,9 @@ class OrchestratorStore:
             for name in (
                 "conversations",
                 "messages",
+                "work_items",
                 "tasks",
-                "missions",
+                "agent_runs",
                 "sessions",
                 "changes",
                 "audit_events",
@@ -1939,6 +2465,7 @@ class OrchestratorStore:
             ):
                 row = self._execute(f"SELECT COUNT(*) AS n FROM {name}").fetchone()
                 result[name] = int(row["n"])
+            result["missions"] = result.get("agent_runs", 0)
         return result
 
 

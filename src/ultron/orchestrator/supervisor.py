@@ -367,10 +367,14 @@ def parse_review(text: str) -> dict[str, Any]:
         )
     if verdict == "pass" and any(item["severity"] == "high" for item in findings):
         raise InvalidProposal("a review with a high severity finding cannot pass")
+    executive_summary = str(payload.get("executive_summary") or "").strip()[:300]
+    if not executive_summary:
+        raise InvalidProposal("review.executive_summary must not be empty")
     return {
         "verdict": verdict,
         "findings": findings,
         "summary": str(payload.get("summary") or "")[:4000],
+        "executive_summary": executive_summary,
     }
 
 

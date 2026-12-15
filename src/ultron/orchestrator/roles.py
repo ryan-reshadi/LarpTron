@@ -121,8 +121,11 @@ Rules:
 4. Return one JSON object only:
    {"verdict":"pass|revise|escalate","findings":[{"issue":"...",
      "evidence":"file:line or test output","severity":"low|medium|high",
-     "required_change":"..."}],"summary":"..."}
+     "required_change":"..."}],"summary":"...",
+    "executive_summary":"one or two plain-language sentences for the user"}
 5. "pass" means you found no blocking problem, not that the change is perfect.
+   The executive_summary is stored in the completion notification and must say
+   what happened and whether it worked, without jargon or raw output.
 6. Do not call any tools, open files or run commands. The diff and raw test
    output in the prompt are the complete evidence. Reply in one message with
    the JSON object only.

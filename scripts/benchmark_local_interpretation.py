@@ -37,39 +37,45 @@ CASES = [
         "utterance": (
             "Create a task to finish the dashboard by 2026-12-20 at 2 PM"
         ),
-        "expect": "create_one_task_titled_finish_the_dashboard",
-        "expect_operations": ["create_task"],
-        "expect_created_tasks": 1,
+        "expect": "create_one_work_item_titled_finish_the_dashboard",
+        "expect_operations": ["create_work_item"],
+        "expect_created_work_items": 1,
+        "expect_outcome": "applied",
     },
     {
         "utterance": "Make it high priority",
-        "expect": "update_same_task_priority_90",
-        "expect_operations": ["update_task"],
-        "expect_created_tasks": 0,
+        "expect": "update_same_work_item_priority_90",
+        "expect_operations": ["update_work_item"],
+        "expect_created_work_items": 0,
+        "expect_outcome": "applied",
     },
     {
         "utterance": "Create a separate task to update the documentation",
-        "expect": "create_second_task_first_unchanged",
-        "expect_operations": ["create_task"],
-        "expect_created_tasks": 1,
+        "expect": "create_second_work_item_first_unchanged",
+        "expect_operations": ["create_work_item"],
+        "expect_created_work_items": 1,
+        "expect_outcome": "applied",
     },
     {
         "utterance": "Remove the deadline from the dashboard task",
-        "expect": "update_first_task_due_at_empty",
-        "expect_operations": ["update_task"],
-        "expect_created_tasks": 0,
+        "expect": "update_first_work_item_due_at_empty",
+        "expect_operations": ["update_work_item"],
+        "expect_created_work_items": 0,
+        "expect_outcome": "applied",
     },
     {
         "utterance": "Cancel the update the documentation task",
-        "expect": "cancel_second_task",
-        "expect_operations": ["cancel_task"],
-        "expect_created_tasks": 0,
+        "expect": "cancel_second_work_item",
+        "expect_operations": ["cancel_work_item"],
+        "expect_created_work_items": 0,
+        "expect_outcome": "applied",
     },
     {
         "utterance": "Thanks, that's all for now.",
-        "expect": "noop_no_mutation",
+        "expect": "answer_no_mutation",
         "expect_operations": [],
-        "expect_created_tasks": 0,
+        "expect_created_work_items": 0,
+        "expect_outcome": "answered",
     },
 ]
 
@@ -83,11 +89,11 @@ def check_case(
             and "dashboard" in str(after[0]["title"]).lower()
             and bool(after[0]["due_at"])
         )
-        return ok, f"tasks={len(after)}"
+        return ok, f"work_items={len(after)}"
     if index == 1:
         ok = (
             len(after) == 1
-            and after[0]["task_id"] == before[0]["task_id"]
+            and after[0]["work_item_id"] == before[0]["work_item_id"]
             and after[0]["priority"] == 90
         )
         return ok, f"priority={after[0]['priority']}"
@@ -97,11 +103,11 @@ def check_case(
             and after[0] == before[0]
             and "documentation" in str(after[1]["title"]).lower()
         )
-        return ok, f"tasks={len(after)}"
+        return ok, f"work_items={len(after)}"
     if index == 3:
         ok = (
             len(after) == 2
-            and after[0]["task_id"] == before[0]["task_id"]
+            and after[0]["work_item_id"] == before[0]["work_item_id"]
             and after[0]["due_at"] == ""
         )
         return ok, f"due_at={after[0]['due_at']!r}"
@@ -113,7 +119,7 @@ def check_case(
         )
         return ok, f"states={[item['state'] for item in after]}"
     ok = after == before
-    return ok, f"tasks={len(after)}"
+    return ok, f"work_items={len(after)}"
 
 
 def check_operations(
@@ -125,13 +131,13 @@ def check_operations(
     """Detect duplicate or invented operations against the case expectation.
 
     Duplicate: the same operation name appears more than once in one response,
-    or more tasks are created than the utterance asks for.
+    or more work items are created than the utterance asks for.
     Invented: an operation is reported that the utterance did not ask for, or
     the store changes when the utterance asks for no change.
     """
     case = CASES[index]
     expected = list(case["expect_operations"])
-    expected_created = int(case["expect_created_tasks"])
+    expected_created = int(case["expect_created_work_items"])
     created = len(after) - len(before)
     issues: list[str] = []
 
@@ -147,9 +153,13 @@ def check_operations(
     if created > expected_created:
         if expected_created > 0:
             duplicate = True
-            issues.append(f"created {created} tasks, expected {expected_created}")
+            issues.append(
+                f"created {created} work items, expected {expected_created}"
+            )
         else:
-            issues.append(f"created {created} tasks, expected none")
+            issues.append(
+                f"created {created} work items, expected none"
+            )
 
     invented = False
     extra = [name for name in operations if name not in expected]
@@ -271,6 +281,12 @@ class _BaselineContext:
     def render_relevant(self) -> str:
         return ""
 
+    def render_recent_messages(self) -> str:
+        return ""
+
+    def render_recent_completions(self) -> str:
+        return ""
+
 
 def measure_prompt_floor(provider: MagnitudeProvider) -> dict[str, object]:
     """Measure template and schema tokens with Magnitude's own tokenizer.
@@ -371,16 +387,16 @@ def main() -> int:
             results = []
             for index, case in enumerate(CASES):
                 before = [
-                    task.to_dict()
-                    for task in orchestrator.store.list_tasks(
+                    item.to_dict()
+                    for item in orchestrator.store.list_work_items(
                         conversation_id=conversation_id, limit=200
                     )
                 ]
                 orchestrator.say(conversation_id, case["utterance"])
                 orchestrator.scheduler.drain(limit=20)
                 after = [
-                    task.to_dict()
-                    for task in orchestrator.store.list_tasks(
+                    item.to_dict()
+                    for item in orchestrator.store.list_work_items(
                         conversation_id=conversation_id, limit=200
                     )
                 ]
@@ -396,7 +412,7 @@ def main() -> int:
                 data = outcome[-1] if outcome else {}
                 parsed = data.get("outcome") in {
                     "applied",
-                    "no_op",
+                    "answered",
                     "clarification_required",
                 }
                 operations = data.get("operations") or []
@@ -404,6 +420,9 @@ def main() -> int:
                     index, operations, before, after
                 )
                 semantic, note = check_case(index, before, after)
+                if data.get("outcome") != case.get("expect_outcome", "applied"):
+                    semantic = False
+                    note = f"{note}; outcome={data.get('outcome')!r}"
                 usage = data.get("usage") or {}
                 case_prompt_tokens = int(usage.get("prompt_tokens") or 0)
                 breakdown, split_valid = token_breakdown(

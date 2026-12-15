@@ -10,7 +10,7 @@ import pytest
 from tests.orchestrator.conftest import PROPOSAL_SCHEMA, Project, make_config
 from ultron.orchestrator.actions import ProposalApplier
 from ultron.orchestrator.commands import CommandService
-from ultron.orchestrator.config import ConfigError, OrchestratorConfig
+from ultron.orchestrator.config import OrchestratorConfig
 from ultron.orchestrator.models import (
     InvalidProposal,
     InvalidState,
@@ -178,10 +178,14 @@ class TestJsonExtraction:
     def test_a_valid_review_is_parsed(self) -> None:
         parsed = parse_review(
             '{"verdict": "revise", "findings": [{"issue": "x", '
-            '"evidence": "a.py:1", "severity": "medium"}], "summary": "fix it"}'
+            '"evidence": "a.py:1", "severity": "medium"}], '
+            '"summary": "fix it", "executive_summary": "One fix remains."}'
         )
         assert parsed["verdict"] == "revise"
         assert parsed["findings"][0]["evidence"] == "a.py:1"
+        assert parsed["executive_summary"] == "One fix remains."
+        with pytest.raises(InvalidProposal, match="executive_summary"):
+            parse_review('{"verdict": "pass", "findings": [], "summary": "ok"}')
 
 
 class TestStore:
@@ -377,8 +381,8 @@ class TestProvidersAndCost:
         entry = ModelEntry(provider="openai", model="m", cost_class=COST_PAID)
         verdict = policy.decide(entry)
         assert verdict.allowed is False
-        assert verdict.decision is CostDecision.BLOCKED_PAID_DISABLED
-        assert verdict.requires_user_authorization is True
+        assert verdict.decision is CostDecision.BLOCKED_PAID
+        assert "zero-cost" in verdict.reason
         with pytest.raises(Exception):
             policy.authorize(entry)
 
@@ -394,41 +398,19 @@ class TestProvidersAndCost:
         assert verdict.allowed is False
         assert verdict.decision is CostDecision.BLOCKED_LOCAL
 
-    def test_paid_needs_configuration_and_a_recorded_authorization(
+    def test_paid_inference_cannot_be_authorized_by_config_or_store(
         self, tmp_path: Path
     ) -> None:
-        config = self._config(
-            tmp_path,
-            paid_inference_authorized=True,
-            authorized_providers=("openai",),
-        )
+        config = self._config(tmp_path)
+        config.validate()
         store = OrchestratorStore(str(tmp_path / "p.db"))
         policy = ZeroSpendPolicy(config, store)
         entry = ModelEntry(provider="openai", model="m", cost_class=COST_PAID)
-        assert policy.decide(entry).decision is CostDecision.BLOCKED_PAID_UNAUTHORIZED
-        store.record_paid_authorization("openai", model="m", budget="5 USD")
-        assert policy.decide(entry).allowed is True
-        store.close()
-
-    def test_authorization_must_name_a_provider(self, tmp_path: Path) -> None:
-        with pytest.raises(ConfigError):
-            OrchestratorConfig(
-                db_path=str(tmp_path / "o.db"),
-                workspace_root=str(tmp_path / "ws"),
-                paid_inference_authorized=True,
-            ).validate()
-
-    def test_an_unauthorized_provider_stays_blocked(self, tmp_path: Path) -> None:
-        config = self._config(
-            tmp_path,
-            paid_inference_authorized=True,
-            authorized_providers=("openai",),
-        )
-        store = OrchestratorStore(str(tmp_path / "q.db"))
-        policy = ZeroSpendPolicy(config, store)
-        store.record_paid_authorization("anthropic")
-        entry = ModelEntry(provider="anthropic", model="m", cost_class=COST_PAID)
-        assert policy.decide(entry).decision is CostDecision.BLOCKED_PAID_UNAUTHORIZED
+        assert policy.decide(entry).decision is CostDecision.BLOCKED_PAID
+        assert not hasattr(config, "paid_inference_authorized")
+        assert not hasattr(store, "record_paid_authorization")
+        assert policy.status()["default_state"] == "ZERO_COST_ONLY"
+        assert policy.status()["paid_inference"] == "disabled"
         store.close()
 
     def test_eligibility_respects_capabilities_and_backoff(
@@ -578,7 +560,10 @@ class TestModelRotation:
                     )
                 return RuntimeResult(
                     ok=True,
-                    text='{"verdict":"pass","findings":[],"summary":"ok"}',
+                    text=(
+                        '{"verdict":"pass","findings":[],"summary":"ok",'
+                        '"executive_summary":"The change works."}'
+                    ),
                 )
 
             def cancel(self, external_id: str) -> bool:

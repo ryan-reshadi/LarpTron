@@ -90,6 +90,7 @@ def interp(
     intent: str,
     operations: list[dict[str, Any]] | None = None,
     *,
+    answer: str | None = None,
     clarification_required: bool = False,
     clarification_question: str | None = None,
 ) -> str:
@@ -97,33 +98,55 @@ def interp(
         {
             "intent": intent,
             "operations": list(operations or []),
+            "answer": answer,
             "clarification_required": clarification_required,
             "clarification_question": clarification_question,
         }
     )
 
 
-def op_create_task(title: str, **fields: Any) -> dict[str, Any]:
-    return {"operation": "create_task", "task": {"title": title, **fields}}
-
-
-def op_update_task(
-    task_id: str, expected_version: int, **changes: Any
+def op_create_work_item(
+    title: str, *, runnable: bool = False, **fields: Any
 ) -> dict[str, Any]:
     return {
-        "operation": "update_task",
-        "target_task_id": task_id,
+        "operation": "create_work_item",
+        "work_item": {"title": title, "runnable": runnable, **fields},
+    }
+
+
+def op_update_work_item(
+    work_item_id: str, expected_version: int, **changes: Any
+) -> dict[str, Any]:
+    return {
+        "operation": "update_work_item",
+        "target_work_item_id": work_item_id,
         "expected_version": expected_version,
         "changes": changes,
     }
 
 
-def op_cancel_task(task_id: str, reason: str = "") -> dict[str, Any]:
+def op_cancel_work_item(work_item_id: str, reason: str = "") -> dict[str, Any]:
     return {
-        "operation": "cancel_task",
-        "target_task_id": task_id,
+        "operation": "cancel_work_item",
+        "target_work_item_id": work_item_id,
         "reason": reason,
     }
+
+
+# Legacy helper names used by existing tests; Work Item is the only object type.
+def op_create_task(title: str, **fields: Any) -> dict[str, Any]:
+    fields.setdefault("runnable", False)
+    return op_create_work_item(title, **fields)
+
+
+def op_update_task(
+    task_id: str, expected_version: int, **changes: Any
+) -> dict[str, Any]:
+    return op_update_work_item(task_id, expected_version, **changes)
+
+
+def op_cancel_task(task_id: str, reason: str = "") -> dict[str, Any]:
+    return op_cancel_work_item(task_id, reason)
 
 
 def make_local(
@@ -176,6 +199,9 @@ __all__ = [
     "interp",
     "make_local",
     "op_cancel_task",
+    "op_cancel_work_item",
     "op_create_task",
+    "op_create_work_item",
     "op_update_task",
+    "op_update_work_item",
 ]

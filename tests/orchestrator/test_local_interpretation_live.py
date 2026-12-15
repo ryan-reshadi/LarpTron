@@ -58,7 +58,7 @@ def test_live_magnitude_nemotron_smoke(tmp_path: Path, project: Project) -> None
             timeout=90.0,
         )
         assert first["state"] == "completed", first
-        tasks = orchestrator.store.list_tasks(conversation_id=conversation)
+        tasks = orchestrator.store.list_work_items(conversation_id=conversation)
         assert len(tasks) == 1, first
         second = orchestrator.say(
             conversation, "Make it due tomorrow at 5 PM", wait=True, timeout=90.0

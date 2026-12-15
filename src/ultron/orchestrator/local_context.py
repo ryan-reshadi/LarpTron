@@ -1,9 +1,9 @@
 """Compact, bounded context for the local text-interpretation layer.
 
-Only the active entity, a small bounded set of recent entities, any pending
-clarification, entities explicitly referenced by the new utterance, runtime
-date/time and the latest utterance are sent to the local model. The full
-conversation transcript and unrelated records are never included.
+Only Work Items, a small bounded set of recent entities, any pending
+clarification, recent conversation turns, bounded recent completion packets,
+runtime date/time and the latest utterance are sent to the local model. The
+full conversation transcript and unrelated records are never included.
 """
 
 from __future__ import annotations
@@ -15,20 +15,31 @@ from datetime import datetime
 from typing import Any, Iterable, Mapping
 from zoneinfo import ZoneInfo
 
-from ultron.orchestrator.models import MISSION_TERMINAL, TASK_TERMINAL
+from ultron.orchestrator.models import TASK_TERMINAL
 
 STATE_KEY = "local_interpretation_state"
 MAX_DESCRIPTION_CHARS = 500
 MAX_TEXT_FIELD_CHARS = 300
 DEFAULT_MAX_RECENT = 5
 DEFAULT_MAX_RELEVANT = 10
+DEFAULT_MAX_RECENT_MESSAGES = 6
+DEFAULT_MAX_RECENT_COMPLETIONS = 2
 MAX_CONTEXT_CHARS = 12000
+MAX_RECENT_MESSAGES_CHARS = 2400
+MAX_RECENT_COMPLETIONS_CHARS = 2400
+
 
 def _compact_json(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
 
 
 _REFERENCE_WORDS = (
+    "that work item",
+    "the work item",
+    "this work item",
+    "that item",
+    "the item",
+    "this item",
     "that task",
     "the task",
     "this task",
@@ -46,7 +57,7 @@ _REFERENCE_WORDS = (
 
 
 def _ref(kind: str, entity_id: str) -> dict[str, str]:
-    return {"type": "task" if kind == "task" else "mission", "id": entity_id}
+    return {"type": "work_item", "id": entity_id}
 
 
 def _normalise_ref(value: Any) -> dict[str, str] | None:
@@ -54,9 +65,10 @@ def _normalise_ref(value: Any) -> dict[str, str] | None:
         return None
     kind = str(value.get("type") or value.get("kind") or "").strip().lower()
     entity_id = str(value.get("id") or "").strip()
-    if kind not in {"task", "mission"} or not entity_id:
+    if kind not in {"work_item", "item", "task", "mission"} or not entity_id:
         return None
-    return _ref(kind, entity_id)
+    # Legacy task/mission references resolve through their Work Item below.
+    return _ref("work_item", entity_id)
 
 
 def _normalise_refs(value: Any, limit: int = 50) -> list[dict[str, str]]:
@@ -171,92 +183,67 @@ def clear_pending(state: LocalConversationState) -> LocalConversationState:
     return state
 
 
-def _payload_key(payload: Mapping[str, Any]) -> tuple[str, str]:
-    kind = str(payload.get("type") or "task")
-    entity_id = str(
-        payload.get("task_id")
-        if kind == "task"
-        else payload.get("mission_id") or ""
-    )
-    return kind, entity_id
+def _find_work_item(store: Any, entity_id: str) -> Any | None:
+    item = store.get_work_item(entity_id)
+    if item is not None:
+        return item
+    run = store.get_mission(entity_id)
+    if run is not None and getattr(run, "work_item_id", ""):
+        return store.get_work_item(run.work_item_id)
+    legacy_task = store.get_task(entity_id)
+    if legacy_task is not None and not getattr(legacy_task, "mission_id", ""):
+        return store.get_work_item(legacy_task.task_id)
+    return None
 
 
-def _entity_payload(
-    store: Any, ref: Mapping[str, str]
-) -> dict[str, Any] | None:
-    kind = ref.get("type")
-    entity_id = str(ref.get("id") or "")
-    if kind == "task":
-        task = store.get_task(entity_id)
-        if task is None:
-            return None
-        payload: dict[str, Any] = {
-            "type": "task",
-            "task_id": task.task_id,
-            "title": task.title,
-            "state": task.state,
-            "priority": task.priority,
-            "version": task.version,
-        }
-        if task.description:
-            payload["description"] = task.description[:MAX_DESCRIPTION_CHARS]
-        if task.due_at:
-            payload["due_at"] = task.due_at
-        if task.timezone:
-            payload["timezone"] = task.timezone
-        if task.acceptance_criteria:
-            payload["acceptance_criteria"] = [
-                str(item)[:MAX_TEXT_FIELD_CHARS][:200]
-                for item in task.acceptance_criteria[:10]
-            ]
-        if task.dependencies:
-            payload["dependencies"] = list(task.dependencies[:20])
-        if task.risk and task.risk != "low":
-            payload["risk"] = task.risk
-        if task.permissions:
-            payload["permissions"] = list(task.permissions[:10])
-        if task.mission_id:
-            payload["mission_id"] = task.mission_id
-        return payload
-    mission = store.get_mission(entity_id)
-    if mission is None:
+def _entity_payload(store: Any, ref: Mapping[str, str]) -> dict[str, Any] | None:
+    item = _find_work_item(store, str(ref.get("id") or ""))
+    if item is None:
         return None
-    payload = {
-        "type": "mission",
-        "mission_id": mission.mission_id,
-        "goal": mission.goal[:MAX_TEXT_FIELD_CHARS],
-        "state": mission.state,
-        "priority": mission.priority,
-        "version": mission.revision,
+    payload: dict[str, Any] = {
+        "type": "work_item",
+        "work_item_id": item.work_item_id,
+        "title": item.title[:MAX_TEXT_FIELD_CHARS],
+        "runnable": bool(item.runnable),
+        "state": item.state,
+        "priority": item.priority,
+        "version": item.version,
     }
-    if mission.project_path:
-        payload["project_path"] = mission.project_path[:500]
-    if mission.acceptance_criteria:
+    if item.description:
+        payload["description"] = item.description[:MAX_DESCRIPTION_CHARS]
+    if item.due_at:
+        payload["due_at"] = item.due_at
+    if item.timezone:
+        payload["timezone"] = item.timezone
+    if item.acceptance_criteria:
         payload["acceptance_criteria"] = [
-            str(item)[:200] for item in mission.acceptance_criteria[:10]
+            str(entry)[:200] for entry in item.acceptance_criteria[:10]
         ]
-    if mission.plan:
-        payload["plan"] = [
-            str(step.get("title") or "")[:200]
-            for step in mission.plan[:20]
-            if isinstance(step, Mapping)
-        ]
+    if item.dependencies:
+        payload["dependencies"] = list(item.dependencies[:20])
+    if item.risk and item.risk != "low":
+        payload["risk"] = item.risk
+    if item.permissions:
+        payload["permissions"] = list(item.permissions[:10])
+    if item.project_path:
+        payload["project_path"] = item.project_path[:500]
+    if item.latest_run_id:
+        payload["latest_run_id"] = item.latest_run_id
+        run = store.get_mission(item.latest_run_id)
+        if run is not None:
+            payload["run_state"] = run.state
     return payload
 
 
 def _entity_exists(store: Any, ref: Mapping[str, str]) -> bool:
-    if ref.get("type") == "task":
-        return store.get_task(str(ref.get("id") or "")) is not None
-    return store.get_mission(str(ref.get("id") or "")) is not None
+    return _find_work_item(store, str(ref.get("id") or "")) is not None
 
 
-def _mentions_entity(utterance_lower: str, entity: Any, kind: str) -> bool:
-    entity_id = (
-        entity.task_id if kind == "task" else entity.mission_id
-    ).lower()
+def _mentions_entity(utterance_lower: str, item: Any) -> bool:
+    entity_id = item.work_item_id.lower()
     if entity_id and entity_id in utterance_lower:
         return True
-    title = (entity.title if kind == "task" else entity.goal).strip().lower()
+    title = item.title.strip().lower()
     return len(title) >= 3 and title in utterance_lower
 
 
@@ -268,7 +255,9 @@ def _has_reference_word(utterance_lower: str) -> bool:
 def _runtime_clock(
     now: datetime | None, timezone_name: str
 ) -> tuple[datetime, str]:
-    tz_name = (timezone_name or os.environ.get("ULTRON_LOCAL_TIMEZONE") or "").strip()
+    tz_name = (
+        timezone_name or os.environ.get("ULTRON_LOCAL_TIMEZONE") or ""
+    ).strip()
     current = now or datetime.now().astimezone()
     if tz_name:
         try:
@@ -295,22 +284,19 @@ class LocalInterpretationContext:
     relevant_entities: list[dict[str, Any]]
     user_utterance: str
     state: LocalConversationState
+    recent_messages: list[dict[str, Any]] = field(default_factory=list)
+    recent_completions: list[dict[str, Any]] = field(default_factory=list)
 
     @property
     def relevant_refs(self) -> list[dict[str, str]]:
         refs: list[dict[str, str]] = []
         seen: set[tuple[str, str]] = set()
         for entity in self.relevant_entities:
-            kind = str(entity.get("type") or "task")
-            entity_id = str(
-                entity.get("task_id")
-                if kind == "task"
-                else entity.get("mission_id") or ""
-            )
-            key = (kind, entity_id)
+            entity_id = str(entity.get("work_item_id") or "")
+            key = ("work_item", entity_id)
             if entity_id and key not in seen:
                 seen.add(key)
-                refs.append(_ref(kind, entity_id))
+                refs.append(_ref("work_item", entity_id))
         return refs
 
     def render_active(self) -> str:
@@ -335,13 +321,9 @@ class LocalInterpretationContext:
             if payload is not None:
                 resolved.append(
                     {
-                        "type": payload.get("type"),
-                        "id": payload.get("task_id")
-                        or payload.get("mission_id")
-                        or "",
-                        "title": payload.get("title")
-                        or payload.get("goal")
-                        or "",
+                        "type": "work_item",
+                        "id": payload.get("work_item_id") or "",
+                        "title": payload.get("title") or "",
                     }
                 )
         rendered["candidate_entities"] = resolved
@@ -351,16 +333,16 @@ class LocalInterpretationContext:
         if not self.relevant_entities:
             return "none"
         excluded = {
-            _payload_key(item)
+            str(item.get("work_item_id") or "")
             for item in (
                 ([self.active_entity] if self.active_entity else [])
                 + list(self.recent_entities)
             )
         }
         unique: list[dict[str, Any]] = []
-        seen: set[tuple[str, str]] = set()
+        seen: set[str] = set()
         for item in self.relevant_entities:
-            key = _payload_key(item)
+            key = str(item.get("work_item_id") or "")
             if key in excluded or key in seen:
                 continue
             seen.add(key)
@@ -368,6 +350,34 @@ class LocalInterpretationContext:
         if not unique:
             return "none"
         return "\n".join(_compact_json(item) for item in unique)
+
+    def render_recent_messages(self) -> str:
+        if not self.recent_messages:
+            return "(none)"
+        lines: list[str] = []
+        total = 0
+        for message in self.recent_messages[-DEFAULT_MAX_RECENT_MESSAGES:]:
+            line = (
+                f"[{message.get('seq', 0)}] {message.get('role', '')}"
+                f" ({message.get('modality', 'typed')}): "
+                f"{str(message.get('content') or '')[:700]}"
+            )
+            if total + len(line) > MAX_RECENT_MESSAGES_CHARS:
+                break
+            lines.append(line)
+            total += len(line)
+        return "\n".join(lines) or "(none)"
+
+    def render_recent_completions(self) -> str:
+        if not self.recent_completions:
+            return "(none)"
+        lines = [
+            _compact_json(item) for item in self.recent_completions
+        ]
+        text = "\n".join(lines)
+        if len(text) > MAX_RECENT_COMPLETIONS_CHARS:
+            return text[:MAX_RECENT_COMPLETIONS_CHARS]
+        return text
 
     def render_context_summary(self) -> str:
         return "\n".join(
@@ -383,14 +393,92 @@ class LocalInterpretationContext:
 def _entity_payload_for_ref(
     context: LocalInterpretationContext, ref: Mapping[str, str]
 ) -> dict[str, Any] | None:
-    kind = ref.get("type")
     entity_id = str(ref.get("id") or "")
     for entity in context.relevant_entities:
-        if kind == "task" and entity.get("task_id") == entity_id:
+        if entity.get("work_item_id") == entity_id:
             return entity
-        if kind == "mission" and entity.get("mission_id") == entity_id:
+    if context.active_entity and context.active_entity.get("work_item_id") == entity_id:
+        return context.active_entity
+    for entity in context.recent_entities:
+        if entity.get("work_item_id") == entity_id:
             return entity
     return None
+
+
+def _recent_messages_payload(
+    store: Any, conversation_id: str, utterance: str
+) -> list[dict[str, Any]]:
+    try:
+        messages = store.list_messages(conversation_id, limit=12)
+    except Exception:  # noqa: BLE001 - context is best effort
+        return []
+    cleaned = [str(utterance or "").strip()]
+    result: list[dict[str, Any]] = []
+    for message in messages:
+        content = str(message.content or "").strip()
+        if message.role == "assistant" and message.modality == "system":
+            # Completion notices are sent separately as bounded packets.
+            continue
+        if content in cleaned:
+            # The current user message is rendered as USER_UTTERANCE.
+            continue
+        result.append(
+            {
+                "seq": int(message.seq),
+                "role": message.role,
+                "modality": message.modality,
+                "content": content[:700],
+            }
+        )
+    return result[-DEFAULT_MAX_RECENT_MESSAGES:]
+
+
+def _recent_completions_payload(
+    store: Any, conversation_id: str
+) -> list[dict[str, Any]]:
+    try:
+        notifications = store.list_notifications(
+            conversation_id=conversation_id, limit=DEFAULT_MAX_RECENT_COMPLETIONS
+        )
+    except Exception:  # noqa: BLE001 - context is best effort
+        return []
+    result: list[dict[str, Any]] = []
+    for note in notifications:
+        packet = note.get("data") if isinstance(note.get("data"), Mapping) else {}
+        details = []
+        for item in (packet.get("details") or [])[:6]:
+            if not isinstance(item, Mapping):
+                continue
+            details.append(
+                {
+                    "title": str(item.get("title") or item.get("key") or "")[:80],
+                    "content": str(item.get("content") or "")[:500],
+                }
+            )
+        artifacts = []
+        for item in (packet.get("artifacts") or [])[:8]:
+            if not isinstance(item, Mapping):
+                continue
+            artifacts.append(
+                {
+                    "kind": str(item.get("kind") or "")[:32],
+                    "value": str(
+                        item.get("path") or item.get("id") or ""
+                    )[:300],
+                }
+            )
+        result.append(
+            {
+                "run_id": str(note.get("run_id") or note.get("mission_id") or ""),
+                "work_item_id": str(note.get("work_item_id") or ""),
+                "title": str(note.get("title") or "")[:200],
+                "status": str(note.get("status") or ""),
+                "summary": str(note.get("summary") or "")[:700],
+                "details": details,
+                "artifacts": artifacts,
+            }
+        )
+    return result
 
 
 def build_local_context(
@@ -412,76 +500,73 @@ def build_local_context(
     max_recent = max(1, min(int(max_recent), 20))
     max_relevant = max(1, min(int(max_relevant), 20))
 
+    items = store.list_work_items(conversation_id=conversation_id, limit=200)
+    by_id = {item.work_item_id: item for item in items}
+
     ordered_refs: list[dict[str, str]] = []
-    seen: set[tuple[str, str]] = set()
+    seen: set[str] = set()
 
     def add(ref: Mapping[str, str] | None) -> None:
         if ref is None:
             return
-        key = (str(ref.get("type")), str(ref.get("id")))
-        if key in seen:
+        item = _find_work_item(store, str(ref.get("id") or ""))
+        if item is None:
             return
-        if not _entity_exists(store, ref):
+        key = item.work_item_id
+        if key in seen or key not in by_id:
             return
         seen.add(key)
-        ordered_refs.append(dict(ref))
+        ordered_refs.append(_ref("work_item", key))
 
     if state.active_entity:
         add(state.active_entity)
     for ref in state.recent_entities[-max_recent:]:
         add(ref)
-    pending_refs: list[dict[str, str]] = []
+    pending_refs = []
     if state.pending_clarification:
         pending_refs = _normalise_refs(
             state.pending_clarification.get("candidate_entities")
         )
         for ref in pending_refs:
             add(ref)
-
-    tasks = store.list_tasks(conversation_id=conversation_id, limit=200)
-    missions = store.list_missions(conversation_id=conversation_id, limit=100)
-    for task in tasks:
-        if _mentions_entity(utterance_lower, task, "task"):
-            add(_ref("task", task.task_id))
-    for mission in missions:
-        if _mentions_entity(utterance_lower, mission, "mission"):
-            add(_ref("mission", mission.mission_id))
+    for item in items:
+        if _mentions_entity(utterance_lower, item):
+            add(_ref("work_item", item.work_item_id))
 
     if not ordered_refs and _has_reference_word(utterance_lower):
-        for task in tasks:
-            if task.state not in {item.value for item in TASK_TERMINAL}:
-                add(_ref("task", task.task_id))
+        for item in items:
+            if item.state not in {entry.value for entry in TASK_TERMINAL}:
+                add(_ref("work_item", item.work_item_id))
                 if len(ordered_refs) >= max_relevant:
                     break
-        for mission in missions:
-            if len(ordered_refs) >= max_relevant:
-                break
-            if mission.state not in {item.value for item in MISSION_TERMINAL}:
-                add(_ref("mission", mission.mission_id))
 
     active_payload = (
         _entity_payload(store, state.active_entity) if state.active_entity else None
     )
-    active_key = _payload_key(active_payload) if active_payload else None
+    if active_payload is not None and active_payload.get("work_item_id") not in by_id:
+        active_payload = None
+    active_key = active_payload.get("work_item_id") if active_payload else None
     recent_payloads: list[dict[str, Any]] = []
     for ref in state.recent_entities[-max_recent:]:
         payload = _entity_payload(store, ref)
-        if payload is not None and _payload_key(payload) != active_key:
+        if (
+            payload is not None
+            and payload.get("work_item_id") in by_id
+            and payload.get("work_item_id") != active_key
+        ):
             recent_payloads.append(payload)
     relevant_payloads: list[dict[str, Any]] = []
     used_chars = 0
     for ref in ordered_refs:
         if len(relevant_payloads) >= max_relevant:
             break
-        payload = active_payload if (
-            active_payload is not None
-            and ref.get("type") == "task"
-            and active_payload.get("task_id") == ref.get("id")
-        ) or (
-            active_payload is not None
-            and ref.get("type") == "mission"
-            and active_payload.get("mission_id") == ref.get("id")
-        ) else _entity_payload(store, ref)
+        item_id = str(ref.get("id") or "")
+        payload = (
+            active_payload
+            if active_payload is not None
+            and active_payload.get("work_item_id") == item_id
+            else _entity_payload(store, ref)
+        )
         if payload is None:
             continue
         size = len(_compact_json(payload))
@@ -489,9 +574,6 @@ def build_local_context(
             break
         relevant_payloads.append(payload)
         used_chars += size
-
-    if active_payload is None:
-        active_payload = None
 
     context = LocalInterpretationContext(
         conversation_id=conversation_id,
@@ -507,12 +589,18 @@ def build_local_context(
         relevant_entities=relevant_payloads,
         user_utterance=str(utterance or ""),
         state=state,
+        recent_messages=_recent_messages_payload(
+            store, conversation_id, utterance
+        ),
+        recent_completions=_recent_completions_payload(store, conversation_id),
     )
     return context
 
 
 __all__ = [
     "DEFAULT_MAX_RECENT",
+    "DEFAULT_MAX_RECENT_COMPLETIONS",
+    "DEFAULT_MAX_RECENT_MESSAGES",
     "DEFAULT_MAX_RELEVANT",
     "LocalConversationState",
     "LocalInterpretationContext",

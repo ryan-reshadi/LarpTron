@@ -1,7 +1,7 @@
 """Strict schema and prompt loader for local interpretation output.
 
-The model proposes one JSON object; this module rejects anything that does not
-match the closed contract exactly before domain validation can run.
+The local model proposes one JSON object; this module rejects anything that
+does not match the closed contract exactly before domain validation can run.
 """
 
 from __future__ import annotations
@@ -20,89 +20,78 @@ PROMPT_PATH = (
 
 MAX_OPERATIONS = 10
 MAX_CLARIFICATION_CHARS = 1000
+MAX_ANSWER_CHARS = 2000
+MAX_OPERATION_KEYS = 8
 
 ALLOWED_DOMAIN_SCHEMA = """\
-Output one JSON object. Top-level keys: intent, operations, \
+Output one JSON object. Top-level keys: intent, operations, answer, \
 clarification_required, clarification_question.
-intent: create_task|update_task|cancel_task|create_mission|update_mission|\
-mixed|clarify|noop. operations: 0-10 objects; [] for noop or clarify; mixed \
->=2. clarification_required: bool. clarification_question: string iff true, \
-else null.
-Copy exact ids/versions from context; task ids start task-, mission ids \
-mission-.
-create_task: {"operation":"create_task","task":{title*, description?, \
-due_at?, timezone?, priority?, acceptance_criteria?, dependencies?, risk?, \
-permissions?}}
-update_task: {"operation":"update_task","target_task_id",\
-"expected_version","changes"}; changes: title, description, due_at, timezone, \
-priority, state, acceptance_criteria, dependencies; clear optional field with \
-"" or []; omit unchanged fields.
-cancel_task: {"operation":"cancel_task","target_task_id","reason"}
-create_mission: {"operation":"create_mission","mission":{goal*, plan?, \
-acceptance_criteria?, project_path?, priority?, risk?, permissions?, \
-needs_approval?}}
-update_mission: {"operation":"update_mission","target_mission_id",\
-"expected_version","changes"}; changes: goal, plan, acceptance_criteria, \
-priority.
-Types: strings unless shown; due_at ISO-8601 with UTC offset; timezone IANA; \
-priority 0-100 (low=30, medium=60, high=90); state open|in_progress|blocked|\
-done|cancelled; risk low|medium|high; acceptance_criteria/permissions \
-[string]; dependencies [task ids this task waits for], only here and once; \
-plan [string or {title, description?}]; needs_approval bool; expected_version \
-int.
+intent: create_work_item|update_work_item|cancel_work_item|mixed|answer|clarify.
+operations: 0-10 objects; [] for answer or clarify; mixed requires >=2 distinct \
+operations and no answer.
+answer: plain-text answer string for intent answer (1-3 short sentences); null \
+for every other intent.
+clarification_required: bool. clarification_question: string iff true, else null.
+Copy exact ids/versions from context; work item ids start work-.
+create_work_item: {"operation":"create_work_item","work_item":{title*, \
+runnable*, description?, due_at?, timezone?, priority?, acceptance_criteria?, \
+dependencies?, risk?, permissions?, project_path?}}
+update_work_item: {"operation":"update_work_item","target_work_item_id",\
+"expected_version","changes"}; changes: title, description, runnable, due_at, \
+timezone, priority, state, acceptance_criteria, dependencies, project_path. \
+Clear an optional field with "" or []; omit unchanged fields.
+cancel_work_item: {"operation":"cancel_work_item","target_work_item_id","reason"}
+Types: strings unless shown; runnable bool is required on create; due_at \
+ISO-8601 with UTC offset; timezone IANA; priority 0-100 (low=30, medium=60, \
+high=90); state open|in_progress|blocked|done|cancelled; risk low|medium|high; \
+acceptance_criteria/permissions [string]; dependencies [work item ids this item \
+waits for]; expected_version int.
 """
 
 INTENTS = frozenset(
     {
-        "create_task",
-        "update_task",
-        "cancel_task",
-        "create_mission",
-        "update_mission",
+        "create_work_item",
+        "update_work_item",
+        "cancel_work_item",
         "mixed",
+        "answer",
         "clarify",
-        "noop",
     }
 )
-MUTATION_INTENTS = INTENTS - {"clarify", "noop"}
+MUTATION_INTENTS = frozenset(
+    {"create_work_item", "update_work_item", "cancel_work_item", "mixed"}
+)
 OPERATION_NAMES = frozenset(
-    {
-        "create_task",
-        "update_task",
-        "cancel_task",
-        "create_mission",
-        "update_mission",
-    }
+    {"create_work_item", "update_work_item", "cancel_work_item"}
 )
 TOP_LEVEL_KEYS = frozenset(
-    {"intent", "operations", "clarification_required", "clarification_question"}
+    {
+        "intent",
+        "operations",
+        "answer",
+        "clarification_required",
+        "clarification_question",
+    }
 )
 _OPERATION_KEYS: dict[str, frozenset[str]] = {
-    "create_task": frozenset({"operation", "task"}),
-    "update_task": frozenset(
-        {"operation", "target_task_id", "expected_version", "changes"}
+    "create_work_item": frozenset({"operation", "work_item"}),
+    "update_work_item": frozenset(
+        {"operation", "target_work_item_id", "expected_version", "changes"}
     ),
-    "cancel_task": frozenset({"operation", "target_task_id", "reason"}),
-    "create_mission": frozenset({"operation", "mission"}),
-    "update_mission": frozenset(
-        {"operation", "target_mission_id", "expected_version", "changes"}
+    "cancel_work_item": frozenset(
+        {"operation", "target_work_item_id", "reason"}
     ),
 }
 _OPERATION_REQUIRED: dict[str, frozenset[str]] = {
-    "create_task": frozenset({"operation", "task"}),
-    "update_task": frozenset(
-        {"operation", "target_task_id", "expected_version", "changes"}
+    "create_work_item": frozenset({"operation", "work_item"}),
+    "update_work_item": frozenset(
+        {"operation", "target_work_item_id", "expected_version", "changes"}
     ),
-    "cancel_task": frozenset({"operation", "target_task_id"}),
-    "create_mission": frozenset({"operation", "mission"}),
-    "update_mission": frozenset(
-        {"operation", "target_mission_id", "expected_version", "changes"}
-    ),
+    "cancel_work_item": frozenset({"operation", "target_work_item_id"}),
 }
 _TARGET_FIELD = {
-    "update_task": "target_task_id",
-    "cancel_task": "target_task_id",
-    "update_mission": "target_mission_id",
+    "update_work_item": "target_work_item_id",
+    "cancel_work_item": "target_work_item_id",
 }
 
 
@@ -128,6 +117,7 @@ class ValidationFailed(LocalInterpretationError):
 class Interpretation:
     intent: str
     operations: list[Proposal] = field(default_factory=list)
+    answer: str = ""
     clarification_required: bool = False
     clarification_question: str = ""
 
@@ -246,8 +236,27 @@ def parse_interpretation(text: str) -> Interpretation:
         raise InvalidModelOutput(
             "intent clarify requires clarification_required true"
         )
-    if intent == "noop" and operations_raw:
-        raise InvalidModelOutput("a no-op response must contain zero operations")
+    if intent == "answer":
+        if operations_raw:
+            raise InvalidModelOutput("an answer response must contain zero operations")
+        if clarification_required:
+            raise InvalidModelOutput("an answer response cannot ask for clarification")
+        answer_raw = payload.get("answer")
+        if not isinstance(answer_raw, str) or not answer_raw.strip():
+            raise InvalidModelOutput(
+                "intent answer requires a non-empty plain-text answer"
+            )
+        if answer_raw.strip().startswith(("{", "[", "```")):
+            raise InvalidModelOutput(
+                "answer must be plain text, not JSON or markdown code"
+            )
+        answer = " ".join(answer_raw.split())[:MAX_ANSWER_CHARS]
+    else:
+        if payload.get("answer") is not None:
+            raise InvalidModelOutput(
+                "answer must be null unless intent is answer"
+            )
+        answer = ""
     if intent in MUTATION_INTENTS and not operations_raw:
         raise InvalidModelOutput(
             f"intent {intent} requires at least one operation"
@@ -297,17 +306,14 @@ def parse_interpretation(text: str) -> Interpretation:
         if operation_name in _TARGET_FIELD:
             target_field = _TARGET_FIELD[operation_name]
             target = str(raw_operation.get(target_field) or "")
-            target_key = (
-                "task" if target_field == "target_task_id" else "mission",
-                target,
-            )
+            target_key = ("work_item", target)
             if target_key in seen_targets:
                 raise InvalidModelOutput(
                     f"operations[{index}] repeats target {target!r}; combine "
-                    "distinct changes to one entity into one operation"
+                    "distinct changes to one work item into one operation"
                 )
             seen_targets.add(target_key)
-            if operation_name == "cancel_task":
+            if operation_name == "cancel_work_item":
                 if target in seen_cancels:
                     raise InvalidModelOutput(
                         f"operations[{index}] cancels {target!r} twice"
@@ -329,6 +335,7 @@ def parse_interpretation(text: str) -> Interpretation:
     return Interpretation(
         intent=intent,
         operations=proposals,
+        answer=answer,
         clarification_required=clarification_required,
         clarification_question=question,
     )
@@ -340,6 +347,7 @@ __all__ = [
     "Interpretation",
     "InvalidModelOutput",
     "LocalInterpretationError",
+    "MAX_ANSWER_CHARS",
     "MAX_OPERATIONS",
     "OPERATION_NAMES",
     "PROMPT_PATH",

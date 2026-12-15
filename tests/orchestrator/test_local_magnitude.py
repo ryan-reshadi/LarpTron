@@ -94,7 +94,7 @@ def test_disabled_local_provider_builds_nothing() -> None:
 
 class TestMagnitudeAdapter:
     def test_complete_uses_models_endpoint_and_exact_model_id(self) -> None:
-        reply = interp("create_task", [op_create_task("Demo")])
+        reply = interp("create_work_item", [op_create_task("Demo")])
         with MagnitudeStub(
             models=[{"id": MODEL_ID, "object": "model", "name": "Nemotron"}],
             replies=[reply],
@@ -231,7 +231,7 @@ class TestMagnitudeEndToEnd:
         config.local_timeout = 5.0
         with MagnitudeStub(
             models=[{"id": MODEL_ID, "object": "model"}],
-            replies=[interp("create_task", [op_create_task("Via Magnitude")])],
+            replies=[interp("create_work_item", [op_create_task("Via Magnitude")])],
         ) as stub:
             config.magnitude_base_url = stub.base_url
             config.validate()
@@ -246,7 +246,7 @@ class TestMagnitudeEndToEnd:
                     source="external_transcription",
                 )
                 orchestrator.scheduler.drain(limit=20)
-                tasks = orchestrator.store.list_tasks(
+                tasks = orchestrator.store.list_work_items(
                     conversation_id=conversation
                 )
                 assert [task.title for task in tasks] == ["Via Magnitude"]
@@ -281,8 +281,8 @@ class TestMagnitudeEndToEnd:
     ) -> None:
         harness, fake = make_local(tmp_path, project)
         fake.replies = [
-            interp("create_task", [op_create_task("Api task")]),
-            interp("create_task", [op_create_task("Speech task")]),
+            interp("create_work_item", [op_create_task("Api task")]),
+            interp("create_work_item", [op_create_task("Speech task")]),
         ]
         app = FastAPI()
         app.include_router(
@@ -303,7 +303,7 @@ class TestMagnitudeEndToEnd:
                 f"/api/conversations/{conversation_id}/messages"
             ).json()["messages"]
             assert [item["role"] for item in messages] == ["user", "assistant"]
-            assert messages[1]["content"].startswith("Created task-")
+            assert messages[1]["content"].startswith("Saved work item ")
             speech = client.post(
                 f"/api/conversations/{conversation_id}/speech",
                 json={"transcript": "Create Speech task"},
@@ -312,7 +312,7 @@ class TestMagnitudeEndToEnd:
             harness.drain()
             titles = sorted(
                 task.title
-                for task in harness.orchestrator.store.list_tasks(
+                for task in harness.orchestrator.store.list_work_items(
                     conversation_id=conversation_id
                 )
             )
@@ -332,7 +332,7 @@ class TestMagnitudeEndToEnd:
         )
         harness, _ = make_local(tmp_path, project, provider=fake)
         supervisor = harness.set_supervisor(
-            interp("create_task", [op_create_task("Should not run")])
+            interp("create_work_item", [op_create_task("Should not run")])
         )
         try:
             conversation_id = harness.orchestrator.start_conversation(
@@ -341,7 +341,7 @@ class TestMagnitudeEndToEnd:
             result = harness.say(conversation_id, "Create a task")
             assert result["state"] == "failed"
             assert supervisor.requests == []
-            assert harness.orchestrator.store.list_tasks() == []
+            assert harness.orchestrator.store.list_work_items() == []
             outcomes = [
                 event["data"].get("outcome")
                 for event in harness.orchestrator.audit(limit=100)
@@ -361,7 +361,7 @@ class TestMagnitudeEndToEnd:
     ) -> None:
         fake = FakeLocalProvider(
             interp(
-                "update_task",
+                "update_work_item",
                 [op_update_task("task-1", 1, priority=90)],
             )
         )

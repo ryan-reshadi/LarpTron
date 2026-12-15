@@ -104,8 +104,6 @@ class OrchestratorConfig:
     opencode_base_url: str = ""
     opencode_api_key_env: str = "OPENCODE_API_KEY"
     opencode_start_server: bool = False
-    paid_inference_authorized: bool = False
-    authorized_providers: tuple[str, ...] = ()
     require_review: bool = True
     # The scheduler reviews the integrated diff. CIM can also review before it
     # integrates; that gate is off by default so a change is reviewed once.
@@ -152,11 +150,6 @@ class OrchestratorConfig:
         env = environ if environ is not None else os.environ
         home = Path(env.get("ULTRON_HOME") or DEFAULT_HOME).expanduser()
         project_root = env.get("ULTRON_PROJECT_ROOT") or os.getcwd()
-        authorized = tuple(
-            item.strip()
-            for item in (env.get("ULTRON_PAID_INFERENCE_PROVIDERS") or "").split(",")
-            if item.strip()
-        )
         config = cls(
             db_path=str(home / "orchestrator.db"),
             workspace_root=str(home / "workspaces"),
@@ -170,10 +163,6 @@ class OrchestratorConfig:
             .rstrip("/"),
             opencode_api_key_env="OPENCODE_API_KEY",
             opencode_start_server=_bool(env, "ULTRON_OPENCODE_START_SERVER", False),
-            paid_inference_authorized=_bool(
-                env, "ULTRON_PAID_INFERENCE_AUTHORIZED", False
-            ),
-            authorized_providers=authorized,
             require_review=_bool(env, "ULTRON_REQUIRE_REVIEW", True),
             cim_pre_review=_bool(env, "ULTRON_CIM_PRE_REVIEW", False),
             allow_unverified_checks=_bool(env, "ULTRON_ALLOW_UNVERIFIED_CHECKS", False),
@@ -258,11 +247,6 @@ class OrchestratorConfig:
             raise ConfigError("ULTRON_ORCHESTRATOR_WORKSPACE_ROOT is empty")
         if self.max_conflict_revisions < 0:
             raise ConfigError("ULTRON_MAX_CONFLICT_REVISIONS cannot be negative")
-        if self.paid_inference_authorized and not self.authorized_providers:
-            raise ConfigError(
-                "ULTRON_PAID_INFERENCE_AUTHORIZED=1 needs "
-                "ULTRON_PAID_INFERENCE_PROVIDERS to name each provider"
-            )
         if self.opencode_base_url and not self.opencode_base_url.startswith(
             ("http://", "https://")
         ):
@@ -335,9 +319,6 @@ class OrchestratorConfig:
                 "ULTRON_LOCAL_MAX_RELEVANT_ENTITIES must be between 1 and 20"
             )
 
-    def payments_blocked(self) -> bool:
-        return not self.paid_inference_authorized
-
     def to_public_dict(self) -> dict[str, Any]:
         """Configuration for the UI and diagnostics. No secrets, no paths to keys."""
         return {
@@ -345,8 +326,6 @@ class OrchestratorConfig:
             "opencode_base_url": self.opencode_base_url,
             "project_root": self.project_root,
             "workspace_root": self.workspace_root,
-            "paid_inference_authorized": self.paid_inference_authorized,
-            "authorized_providers": list(self.authorized_providers),
             "require_review": self.require_review,
             "cim_pre_review": self.cim_pre_review,
             "allow_unverified_checks": self.allow_unverified_checks,

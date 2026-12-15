@@ -55,6 +55,8 @@ _REQUIRED_PLACEHOLDERS = frozenset(
         "recent_entities",
         "pending_clarification",
         "relevant_entities",
+        "recent_messages",
+        "recent_completions",
         "allowed_domain_schema",
         "user_utterance",
     }
@@ -76,6 +78,8 @@ def render_interpretation_prompt(
         "recent_entities": context.render_recent(),
         "pending_clarification": context.render_pending(),
         "relevant_entities": context.render_relevant(),
+        "recent_messages": context.render_recent_messages(),
+        "recent_completions": context.render_recent_completions(),
         "allowed_domain_schema": schema,
         "user_utterance": str(utterance),
     }
@@ -266,6 +270,8 @@ class LocalInterpreter:
             context.render_recent(),
             context.render_pending(),
             context.render_relevant(),
+            context.render_recent_messages(),
+            context.render_recent_completions(),
         ]
         dynamic_chars = sum(len(item) for item in context_values)
         utterance_chars = len(str(text))
@@ -359,6 +365,15 @@ class LocalInterpreter:
             )
             return self._finish(result, actor=f"model:{base['model']}")
 
+        if interpretation.intent == "answer":
+            result = LocalInterpretationOutcome(
+                outcome="answered",
+                reply=interpretation.answer,
+                intent="answer",
+                **base,
+            )
+            return self._finish(result, actor=f"model:{base['model']}")
+
         try:
             plan = self.validate_plan(
                 interpretation,
@@ -402,10 +417,13 @@ class LocalInterpreter:
                     applied_results.append(applied)
                 refs: list[dict[str, str]] = []
                 for applied in applied_results:
-                    if applied.mission_id:
-                        refs.append({"type": "mission", "id": applied.mission_id})
-                    if applied.task_id:
-                        refs.append({"type": "task", "id": applied.task_id})
+                    if applied.work_item_id:
+                        refs.append(
+                            {
+                                "type": "work_item",
+                                "id": applied.work_item_id,
+                            }
+                        )
                 state = context.state
                 record_applied(state, refs, max_recent=max_recent)
                 clear_pending(state)
@@ -466,13 +484,13 @@ class LocalInterpreter:
             raise ValidationFailed(
                 "a clarification response cannot contain operations"
             )
-        if interpretation.intent == "noop":
-            return ValidatedPlan(no_op=True)
+        if interpretation.intent == "answer":
+            raise ValidationFailed("an answer response cannot contain operations")
         proposals: list[Proposal] = []
         already_satisfied: list[Proposal] = []
         no_op_messages: list[str] = []
         for proposal in interpretation.operations:
-            satisfied_reply = self._validate_proposal(
+            satisfied_reply = self._validate_work_item_proposal(
                 proposal, conversation_id=conversation_id
             )
             if satisfied_reply:
@@ -491,6 +509,122 @@ class LocalInterpreter:
                 no_op_reply=" ".join(no_op_messages) or "No change was needed.",
             )
         return ValidatedPlan(proposals=proposals)
+
+    def _validate_work_item_proposal(
+        self, proposal: Proposal, *, conversation_id: str
+    ) -> str:
+        """Return a no-op reply when already satisfied; raise when invalid."""
+        operation = proposal.operation
+        if operation is ProposalOperation.CREATE_WORK_ITEM:
+            draft = proposal.work_item
+            if draft is None:
+                raise ValidationFailed("create_work_item needs a work_item object")
+            try:
+                self.applier._validate_work_dependencies(
+                    draft.dependencies, conversation_id
+                )
+                if draft.runnable or draft.project_path.strip():
+                    self.applier._project_path(
+                        draft.project_path,
+                        conversation_id,
+                        require_git=draft.runnable,
+                    )
+            except (InvalidState, OrchestratorError) as exc:
+                raise ValidationFailed(str(exc)) from exc
+            return ""
+        if operation is ProposalOperation.UPDATE_WORK_ITEM:
+            item = self.store.get_work_item(proposal.target_work_item_id)
+            if item is None:
+                raise ValidationFailed(
+                    f"work item {proposal.target_work_item_id} does not exist"
+                )
+            if item.conversation_id and item.conversation_id != conversation_id:
+                raise ValidationFailed(
+                    f"work item {item.work_item_id} belongs to another conversation"
+                )
+            if item.state == TaskState.CANCELLED.value:
+                raise ValidationFailed(f"work item {item.work_item_id} is cancelled")
+            if proposal.expected_version != item.version:
+                raise ValidationFailed(
+                    f"work item {item.work_item_id} is at version {item.version}, "
+                    f"not {proposal.expected_version}"
+                )
+            changes = dict(proposal.work_item_changes)
+            if not changes:
+                raise ValidationFailed("update_work_item needs at least one change")
+            if "state" in changes:
+                try:
+                    ensure_task_move(
+                        TaskState(item.state), TaskState(changes["state"])
+                    )
+                except InvalidState as exc:
+                    raise ValidationFailed(str(exc)) from exc
+            if "dependencies" in changes:
+                try:
+                    self.applier._validate_work_dependencies(
+                        changes["dependencies"], conversation_id
+                    )
+                    self.applier._check_work_cycle(
+                        item.work_item_id, changes["dependencies"]
+                    )
+                except (InvalidState, OrchestratorError) as exc:
+                    raise ValidationFailed(str(exc)) from exc
+            wants_runnable = bool(changes.get("runnable", item.runnable))
+            if wants_runnable or "project_path" in changes:
+                project_path = str(
+                    changes.get("project_path", item.project_path) or ""
+                ).strip()
+                try:
+                    if wants_runnable or project_path:
+                        self.applier._project_path(
+                            project_path,
+                            conversation_id,
+                            require_git=wants_runnable,
+                        )
+                except OrchestratorError as exc:
+                    raise ValidationFailed(str(exc)) from exc
+            equal_fields: list[str] = []
+            for name, value in changes.items():
+                current = getattr(item, name, None)
+                if name == "project_path":
+                    current = str(current or "")
+                    wanted = str(value or "")
+                else:
+                    wanted = value
+                if name == "runnable":
+                    current = bool(current)
+                    wanted = bool(wanted)
+                if _values_equal(current, wanted):
+                    equal_fields.append(name)
+            if len(equal_fields) == len(changes):
+                return (
+                    f"No change was needed: work item {item.work_item_id} already "
+                    f"has {', '.join(sorted(changes))} set as requested."
+                )
+            if equal_fields:
+                raise ValidationFailed(
+                    "update_work_item repeats unchanged fields: "
+                    f"{sorted(equal_fields)}"
+                )
+            return ""
+        if operation is ProposalOperation.CANCEL_WORK_ITEM:
+            item = self.store.get_work_item(proposal.target_work_item_id)
+            if item is None:
+                raise ValidationFailed(
+                    f"work item {proposal.target_work_item_id} does not exist"
+                )
+            if item.conversation_id and item.conversation_id != conversation_id:
+                raise ValidationFailed(
+                    f"work item {item.work_item_id} belongs to another conversation"
+                )
+            if item.state == TaskState.CANCELLED.value:
+                return f"Work item {item.work_item_id} is already cancelled."
+            try:
+                ensure_task_move(TaskState(item.state), TaskState.CANCELLED)
+            except InvalidState as exc:
+                raise ValidationFailed(str(exc)) from exc
+            return ""
+        raise ValidationFailed(f"unsupported operation {operation.value}")
 
     def _validate_proposal(
         self, proposal: Proposal, *, conversation_id: str
@@ -705,6 +839,14 @@ class LocalInterpretationOutcome:
     error: str = ""
 
     @property
+    def work_item_ids(self) -> list[str]:
+        return list(self.task_ids)
+
+    @property
+    def run_ids(self) -> list[str]:
+        return list(self.mission_ids)
+
+    @property
     def is_failure(self) -> bool:
         return self.outcome in {
             "invalid_model_output",
@@ -725,6 +867,8 @@ class LocalInterpretationOutcome:
             "message_id": self.message_id,
             "intent": self.intent,
             "operations": list(self.operations),
+            "work_item_ids": list(self.task_ids),
+            "run_ids": list(self.mission_ids),
             "task_ids": list(self.task_ids),
             "mission_ids": list(self.mission_ids),
             "applied": [dict(item) for item in self.applied],

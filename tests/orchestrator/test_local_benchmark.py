@@ -19,13 +19,17 @@ def _load_benchmark():
 
 benchmark = _load_benchmark()
 
-TASK_A = {
-    "task_id": "t1",
+ITEM_A = {
+    "work_item_id": "w1",
     "title": "finish the dashboard",
     "priority": 50,
     "due_at": "2026-12-20T14:00:00-05:00",
 }
-TASK_B = {"task_id": "t2", "title": "update the documentation", "priority": 50}
+ITEM_B = {
+    "work_item_id": "w2",
+    "title": "update the documentation",
+    "priority": 50,
+}
 
 
 def _valid_result(index: int, floor: dict[str, int]) -> dict[str, object]:
@@ -76,42 +80,55 @@ def test_baseline_context_has_no_runtime_date_or_time():
     context = benchmark._BaselineContext()
     assert context.current_datetime == ""
     assert context.timezone == ""
+    assert context.render_recent_messages() == ""
+    assert context.render_recent_completions() == ""
 
 
 def test_duplicate_operation_is_flagged():
     duplicate, invented, issues = benchmark.check_operations(
-        1, ["update_task", "update_task"], [TASK_A], [TASK_A]
+        1, ["update_work_item", "update_work_item"], [ITEM_A], [ITEM_A]
     )
     assert duplicate is True
     assert invented is False
-    assert any("duplicate operation update_task" in item for item in issues)
+    assert any("duplicate operation update_work_item" in item for item in issues)
 
 
-def test_extra_created_task_is_flagged_as_duplicate():
+def test_extra_created_work_item_is_flagged_as_duplicate():
     duplicate, invented, issues = benchmark.check_operations(
-        0, ["create_task"], [], [TASK_A, TASK_B]
+        0, ["create_work_item"], [], [ITEM_A, ITEM_B]
     )
     assert duplicate is True
     assert invented is False
-    assert any("created 2 tasks, expected 1" in item for item in issues)
+    assert any("created 2 work items, expected 1" in item for item in issues)
 
 
 def test_unrequested_operation_is_flagged_as_invented():
     duplicate, invented, issues = benchmark.check_operations(
-        0, ["create_task", "update_task"], [], [TASK_A]
+        0, ["create_work_item", "update_work_item"], [], [ITEM_A]
     )
     assert duplicate is False
     assert invented is True
-    assert any("invented operation update_task" in item for item in issues)
+    assert any("invented operation update_work_item" in item for item in issues)
 
 
 def test_non_empty_noop_result_is_flagged_as_invented():
     duplicate, invented, issues = benchmark.check_operations(
-        5, [], [TASK_A], [TASK_A, TASK_B]
+        5, [], [ITEM_A], [ITEM_A, ITEM_B]
     )
     assert duplicate is False
     assert invented is True
     assert any("store changed for a no-op utterance" in item for item in issues)
+
+
+def test_answered_case_without_mutation_is_correct():
+    semantic, _ = benchmark.check_case(5, [ITEM_A], [ITEM_A])
+    assert semantic is True
+    duplicate, invented, issues = benchmark.check_operations(
+        5, [], [ITEM_A], [ITEM_A]
+    )
+    assert duplicate is False
+    assert invented is False
+    assert issues == []
 
 
 def _results_with_case(
@@ -144,10 +161,14 @@ def test_clean_results_pass_summary():
 
 def test_crafted_duplicate_and_invented_results_fail_report_ok():
     crafted = [
-        _results_with_case(1, ["update_task", "update_task"], [TASK_A], [TASK_A]),
-        _results_with_case(0, ["create_task"], [], [TASK_A, TASK_B]),
-        _results_with_case(0, ["create_task", "update_task"], [], [TASK_A]),
-        _results_with_case(5, [], [TASK_A], [TASK_A, TASK_B]),
+        _results_with_case(
+            1, ["update_work_item", "update_work_item"], [ITEM_A], [ITEM_A]
+        ),
+        _results_with_case(0, ["create_work_item"], [], [ITEM_A, ITEM_B]),
+        _results_with_case(
+            0, ["create_work_item", "update_work_item"], [], [ITEM_A]
+        ),
+        _results_with_case(5, [], [ITEM_A], [ITEM_A, ITEM_B]),
     ]
     for results in crafted:
         summary = benchmark.summarize_results(results)

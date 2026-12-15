@@ -38,17 +38,13 @@ def cli(harness: Harness, monkeypatch: pytest.MonkeyPatch) -> CliRunner:
 
 
 class TestMissionApi:
-    def test_the_local_ui_is_served(self, client: TestClient) -> None:
-        response = client.get("/ui")
-        assert response.status_code == 200
-        assert "OpenUltron" in response.text
-        assert "Content-Security-Policy" in response.headers
-        assert "nosniff" in response.headers["X-Content-Type-Options"]
+    def test_the_legacy_local_ui_is_gone(self, client: TestClient) -> None:
+        assert client.get("/ui").status_code == 404
 
     def test_status_reports_the_control_plane(self, client: TestClient) -> None:
         body = client.get("/api/missions/status").json()
         assert body["runtime"] == "opencode"
-        assert body["zero_spend"]["default_state"] == "PAID_INFERENCE_DISABLED"
+        assert body["zero_spend"]["default_state"] == "ZERO_COST_ONLY"
         assert "implementation" in body["lanes"]
 
     def test_a_conversation_round_trip(
@@ -84,6 +80,75 @@ class TestMissionApi:
             "messages"
         ]
         assert "OpenUltron status" in messages[1]["content"]
+
+    def test_work_item_and_run_api_round_trip(
+        self, client: TestClient, harness: Harness
+    ) -> None:
+        harness.set_implementer(
+            lambda request: _write(request.workspace, "greet.txt", "hello\n")
+        )
+        harness.set_supervisor(
+            mission_reply("Add a greeting", ["Add greet.txt"])
+        )
+        harness.set_reviewer(review_reply("pass"))
+        created = client.post(
+            "/api/work-items",
+            json={
+                "title": "Add a greeting",
+                "runnable": True,
+                "project_path": str(harness.project.path),
+                "acceptance_criteria": ["greet.txt exists"],
+            },
+        )
+        assert created.status_code == 201, created.text
+        body = created.json()
+        work_item_id = body["work_item"]["work_item_id"]
+        run_id = body["run_id"]
+        assert run_id
+        harness.drain()
+        detail = client.get(f"/api/work-items/{work_item_id}").json()
+        assert detail["work_item"]["title"] == "Add a greeting"
+        assert detail["work_item"]["runnable"] is True
+        assert detail["runs"]
+        assert detail["runs"][0]["run_id"] == run_id
+        listing = client.get("/api/work-items").json()["work_items"]
+        assert [item["work_item_id"] for item in listing] == [work_item_id]
+        runs = client.get("/api/runs").json()["runs"]
+        assert [run["run_id"] for run in runs] == [run_id]
+        run_detail = client.get(f"/api/runs/{run_id}").json()
+        assert run_detail["mission"]["state"] == "accepted"
+        assert run_detail["work_item"]["work_item_id"] == work_item_id
+        updated = client.patch(
+            f"/api/work-items/{work_item_id}",
+            json={
+                "priority": 90,
+                "expected_version": detail["work_item"]["version"],
+            },
+        )
+        assert updated.status_code == 200, updated.text
+        assert updated.json()["work_item"]["priority"] == 90
+        assert client.get("/api/notifications").json()["notifications"]
+        audit = client.get(
+            f"/api/audit?conversation_id={detail['work_item']['conversation_id']}"
+        ).json()["events"]
+        assert audit
+
+    def test_todo_work_item_does_not_start_a_run(
+        self, client: TestClient, harness: Harness
+    ) -> None:
+        created = client.post(
+            "/api/work-items",
+            json={"title": "Buy milk"},
+        )
+        assert created.status_code == 201, created.text
+        body = created.json()
+        assert body["work_item"]["runnable"] is False
+        assert body["run_id"] == ""
+        assert client.get("/api/runs").json()["runs"] == []
+        work_item_id = body["work_item"]["work_item_id"]
+        cancelled = client.post(f"/api/work-items/{work_item_id}/cancel")
+        assert cancelled.status_code == 200
+        assert cancelled.json()["work_item"]["state"] == "cancelled"
 
     def test_a_mission_is_created_and_listed(
         self, client: TestClient, harness: Harness
@@ -225,7 +290,8 @@ class TestMissionCli:
         result = cli.invoke(mission_cli, ["status"])
         assert result.exit_code == 0, result.output
         assert "runtime=opencode" in result.output
-        assert "Paid inference: disabled" in result.output
+        assert "Policy: zero_cost_only" in result.output
+        assert "paid inference: disabled" in result.output
 
     def test_create_and_show(self, cli: CliRunner, harness: Harness) -> None:
         created = cli.invoke(

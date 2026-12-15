@@ -49,10 +49,10 @@ def status(as_json: bool) -> None:
         f"schema={data['schema_version']}"
     )
     spend = data["zero_spend"]
-    paid = "authorized" if spend["paid_inference_authorized"] else "disabled"
     console.print(
-        f"Paid inference: {paid}; "
-        f"local inference: {spend.get('local_inference', 'blocked')}"
+        f"Policy: {spend.get('policy', 'zero_cost_only')}; "
+        f"paid inference: {spend.get('paid_inference', 'disabled')}; "
+        f"local reasoning: {spend.get('local_inference', 'disabled_for_reasoning')}"
     )
     lanes = Table(title="Lanes")
     lanes.add_column("lane")

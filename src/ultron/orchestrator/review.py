@@ -35,6 +35,7 @@ class ReviewOutcome:
     verdict: str
     findings: list[dict[str, Any]] = field(default_factory=list)
     summary: str = ""
+    executive_summary: str = ""
     model: str = ""
     session_id: str = ""
 
@@ -47,6 +48,7 @@ class ReviewOutcome:
             "verdict": self.verdict,
             "findings": [dict(item) for item in self.findings],
             "summary": self.summary,
+            "executive_summary": self.executive_summary,
             "model": self.model,
             "session_id": self.session_id,
         }
@@ -174,6 +176,7 @@ class Reviewer:
             verdict=str(parsed["verdict"]),
             findings=list(parsed["findings"]),
             summary=str(parsed["summary"]),
+            executive_summary=str(parsed["executive_summary"]),
             model=run.model,
             session_id=run.session_id,
         )

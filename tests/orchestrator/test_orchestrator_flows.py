@@ -526,7 +526,8 @@ class TestProviderOutage:
                 == []
             )
             status = orchestrator.providers()
-            assert status["zero_spend"]["default_state"] == "PAID_INFERENCE_DISABLED"
+            assert status["zero_spend"]["default_state"] == "ZERO_COST_ONLY"
+            assert status["zero_spend"]["paid_inference"] == "disabled"
             assert orchestrator.store.list_sessions() == []
         finally:
             orchestrator.store.close()
@@ -620,7 +621,7 @@ class TestStatusAndDiagnostics:
         assert status["runtime"] == "opencode"
         assert status["lanes"]["interactive"]["queued"] == 0
         assert status["models"][0]["cost_class"] == "free"
-        assert status["zero_spend"]["paid_inference_authorized"] is False
+        assert status["zero_spend"]["paid_inference"] == "disabled"
         assert status["counts"]["tasks"] == 1
         assert status["config"]["require_review"] is True
 

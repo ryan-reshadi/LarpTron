@@ -122,6 +122,24 @@ def validate_project_path(path: str, root: str = "") -> str:
     return str(resolved)
 
 
+def default_project_path(project_root: str) -> str:
+    """Return the configured default Git project, or an empty string.
+
+    ``ULTRON_DEFAULT_PROJECT`` wins. Otherwise the allowed project root is
+    used only when the root itself is a Git repository; a parent directory of
+    several projects is never guessed.
+    """
+    explicit = os.environ.get("ULTRON_DEFAULT_PROJECT", "").strip()
+    candidate = explicit or (project_root or "").strip()
+    if not candidate:
+        return ""
+    try:
+        resolved = validate_project_path(candidate, project_root)
+    except (WorkspaceError, PolicyViolation):
+        return ""
+    return resolved if is_git_repository(resolved) else ""
+
+
 def is_protected_path(path: str, protected: Iterable[str] = ()) -> bool:
     target = Path(path).expanduser()
     try:
@@ -211,20 +229,28 @@ class WorkspaceInfo:
 class WorkspaceManager:
     """Creates and inspects one Git worktree per mission."""
 
-    def __init__(self, root: str, *, protected_paths: Iterable[str] = ()) -> None:
+    def __init__(
+        self,
+        root: str,
+        *,
+        protected_paths: Iterable[str] = (),
+        allowed_root: str = "",
+    ) -> None:
         self.root = Path(root).expanduser()
         self.protected_paths = tuple(protected_paths)
+        self.allowed_root = allowed_root
 
     def _path_for(self, mission_id: str) -> Path:
         safe = re.sub(r"[^A-Za-z0-9._-]", "-", mission_id)
         return self.root / safe
 
     def create(self, mission_id: str, project_path: str) -> WorkspaceInfo:
-        if is_protected_path(project_path, self.protected_paths):
-            raise PolicyViolation(f"project {project_path} is in a protected location")
-        if not is_git_repository(project_path):
+        resolved = validate_project_path(project_path, self.allowed_root)
+        if is_protected_path(resolved, self.protected_paths):
+            raise PolicyViolation(f"project {resolved} is in a protected location")
+        if not is_git_repository(resolved):
             raise WorkspaceError(
-                f"{project_path} is not a Git repository. OpenUltron refuses to "
+                f"{resolved} is not a Git repository. OpenUltron refuses to "
                 "copy files for integration; initialise Git or choose another "
                 "project before running an implementation mission."
             )
@@ -232,17 +258,17 @@ class WorkspaceManager:
         path = self._path_for(mission_id)
         if path.exists():
             raise WorkspaceError(f"workspace {path} already exists for {mission_id}")
-        base = git_head(project_path)
+        base = git_head(resolved)
         branch = f"ultron/{re.sub(r'[^A-Za-z0-9._-]', '-', mission_id)}"
         run_git(
             ["worktree", "add", "-b", branch, str(path), base],
-            cwd=project_path,
+            cwd=resolved,
         )
         return WorkspaceInfo(
             workspace_id=f"ws-{mission_id}",
             mission_id=mission_id,
             path=str(path),
-            project_path=project_path,
+            project_path=resolved,
             branch=branch,
             base_revision=base,
         )
@@ -360,6 +386,7 @@ __all__ = [
     "WorkspaceInfo",
     "WorkspaceManager",
     "canonical_is_clean",
+    "default_project_path",
     "git_head",
     "is_git_repository",
     "is_protected_path",

@@ -14,7 +14,9 @@ from tests.orchestrator.local_helpers import (
     make_local,
     op_cancel_task,
     op_create_task,
+    op_create_work_item,
     op_update_task,
+    op_update_work_item,
 )
 from ultron.orchestrator.local_context import (
     STATE_KEY,
@@ -64,8 +66,8 @@ class TestInputBoundary:
     ) -> None:
         harness, fake = local
         fake.replies = [
-            interp("create_task", [op_create_task("Typed task")]),
-            interp("create_task", [op_create_task("Spoken task")]),
+            interp("create_work_item", [op_create_task("Typed task")]),
+            interp("create_work_item", [op_create_task("Spoken task")]),
         ]
         typed = harness.say(conversation, "Create a task called Typed task")
         assert typed["state"] == "completed"
@@ -74,7 +76,7 @@ class TestInputBoundary:
         )
         assert submitted.queued is True
         harness.drain()
-        tasks = harness.orchestrator.store.list_tasks(
+        tasks = harness.orchestrator.store.list_work_items(
             conversation_id=conversation
         )
         assert sorted(task.title for task in tasks) == [
@@ -93,7 +95,7 @@ class TestInputBoundary:
         self, local, conversation: str
     ) -> None:
         harness, fake = local
-        fake.replies = [interp("create_task", [op_create_task("Keep text")])]
+        fake.replies = [interp("create_work_item", [op_create_task("Keep text")])]
         raw = "  Create   a task called Keep text  \n"
         harness.orchestrator.say(conversation, raw, source="text")
         harness.drain()
@@ -120,16 +122,16 @@ class TestInputBoundary:
         assert result["state"] == "failed"
         assert "empty" in result["reply"].lower()
         assert fake.calls == 0
-        assert harness.orchestrator.store.list_tasks() == []
+        assert harness.orchestrator.store.list_work_items() == []
 
     def test_multiple_queued_utterances_are_not_lost(
         self, local, conversation: str, project: Project
     ) -> None:
         harness, fake = local
         fake.replies = [
-            interp("create_task", [op_create_task("One")]),
-            interp("create_task", [op_create_task("Two")]),
-            interp("create_task", [op_create_task("Three")]),
+            interp("create_work_item", [op_create_task("One")]),
+            interp("create_work_item", [op_create_task("Two")]),
+            interp("create_work_item", [op_create_task("Three")]),
         ]
         orchestrator = harness.orchestrator
         for text in ("one", "two", "three"):
@@ -137,7 +139,7 @@ class TestInputBoundary:
         harness.drain()
         titles = [
             task.title
-            for task in orchestrator.store.list_tasks(conversation_id=conversation)
+            for task in orchestrator.store.list_work_items(conversation_id=conversation)
         ]
         assert sorted(titles) == ["One", "Three", "Two"]
         assert fake.calls == 3
@@ -148,7 +150,7 @@ class TestInterpretationSemantics:
         harness, fake = local
         fake.replies = [
             interp(
-                "create_task",
+                "create_work_item",
                 [
                     op_create_task(
                         "Finish the dashboard",
@@ -162,12 +164,12 @@ class TestInterpretationSemantics:
             conversation, "Create a task to finish the dashboard"
         )
         assert result["state"] == "completed"
-        task = harness.orchestrator.store.require_task(result["task_id"])
+        task = harness.orchestrator.store.require_work_item(result["task_id"])
         assert task.title == "Finish the dashboard"
         assert task.priority == 60
         assert task.acceptance_criteria == ["the dashboard loads"]
         assert task.version == 1
-        assert "task_created" in {
+        assert "work_item_created" in {
             item["event_type"] for item in harness.orchestrator.audit(limit=50)
         }
         assert "applied" in audit_outcomes(harness)
@@ -180,20 +182,20 @@ class TestInterpretationSemantics:
 
         def responder(prompt: str, index: int) -> str:
             if index == 1:
-                return interp("create_task", [op_create_task("Pay bills")])
-            task = store.list_tasks(conversation_id=conversation)[0]
+                return interp("create_work_item", [op_create_task("Pay bills")])
+            task = store.list_work_items(conversation_id=conversation)[0]
             return interp(
-                "update_task",
+                "update_work_item",
                 [op_update_task(task.task_id, task.version, priority=90)],
             )
 
         fake.responder = responder
         harness.say(conversation, "Create a task to pay bills")
         second = harness.say(conversation, "Make it high priority")
-        task = store.require_task(second["task_id"])
+        task = store.require_work_item(second["task_id"])
         assert task.priority == 90
         assert task.version == 2
-        assert len(store.list_tasks(conversation_id=conversation)) == 1
+        assert len(store.list_work_items(conversation_id=conversation)) == 1
         assert "Pay bills" in fake.prompts[1]
         assert task.task_id in fake.prompts[1]
         assert '"priority":0' in fake.prompts[1]
@@ -205,7 +207,7 @@ class TestInterpretationSemantics:
         harness, fake = local
         fake.replies = [
             interp(
-                "create_task",
+                "create_work_item",
                 [
                     op_create_task(
                         "First",
@@ -214,15 +216,15 @@ class TestInterpretationSemantics:
                     )
                 ],
             ),
-            interp("create_task", [op_create_task("Second", priority=30)]),
+            interp("create_work_item", [op_create_task("Second", priority=30)]),
         ]
         first = harness.say(conversation, "Create first task")
         harness.say(conversation, "Create a second task")
-        tasks = harness.orchestrator.store.list_tasks(
+        tasks = harness.orchestrator.store.list_work_items(
             conversation_id=conversation
         )
         assert len(tasks) == 2
-        first_task = harness.orchestrator.store.require_task(first["task_id"])
+        first_task = harness.orchestrator.store.require_work_item(first["task_id"])
         assert first_task.title == "First"
         assert first_task.priority == 90
         assert first_task.version == 1
@@ -237,7 +239,7 @@ class TestInterpretationSemantics:
         def responder(prompt: str, index: int) -> str:
             if index == 1:
                 return interp(
-                    "create_task",
+                    "create_work_item",
                     [
                         op_create_task(
                             "Submit report",
@@ -246,18 +248,18 @@ class TestInterpretationSemantics:
                         )
                     ],
                 )
-            task = store.list_tasks(conversation_id=conversation)[0]
+            task = store.list_work_items(conversation_id=conversation)[0]
             return interp(
-                "update_task",
+                "update_work_item",
                 [op_update_task(task.task_id, task.version, due_at="")],
             )
 
         fake.responder = responder
         first = harness.say(conversation, "Create report task due Friday")
-        created = store.require_task(first["task_id"])
+        created = store.require_work_item(first["task_id"])
         assert created.due_at
         harness.say(conversation, "Remove the deadline from it")
-        task = store.require_task(first["task_id"])
+        task = store.require_work_item(first["task_id"])
         assert task.due_at == ""
         assert task.version == 2
 
@@ -266,22 +268,22 @@ class TestInterpretationSemantics:
     ) -> None:
         harness, fake = local
         store = harness.orchestrator.store
-        first = store.create_task(title="Alpha", conversation_id=conversation)
-        second = store.create_task(title="Beta", conversation_id=conversation)
+        first = store.create_work_item(title="Alpha", conversation_id=conversation)
+        second = store.create_work_item(title="Beta", conversation_id=conversation)
         fake.replies = [
-            interp("cancel_task", [op_cancel_task(first.task_id, "not needed")])
+            interp("cancel_work_item", [op_cancel_task(first.task_id, "not needed")])
         ]
         harness.say(conversation, f"Cancel task {first.task_id}")
-        assert store.require_task(first.task_id).state == "cancelled"
-        assert store.require_task(second.task_id).state == "open"
+        assert store.require_work_item(first.task_id).state == "cancelled"
+        assert store.require_work_item(second.task_id).state == "open"
 
     def test_ambiguous_reference_asks_clarification_with_no_operations(
         self, local, conversation: str
     ) -> None:
         harness, fake = local
         store = harness.orchestrator.store
-        one = store.create_task(title="One", conversation_id=conversation)
-        two = store.create_task(title="Two", conversation_id=conversation)
+        one = store.create_work_item(title="One", conversation_id=conversation)
+        two = store.create_work_item(title="Two", conversation_id=conversation)
         fake.replies = [
             interp(
                 "clarify",
@@ -292,8 +294,8 @@ class TestInterpretationSemantics:
         result = harness.say(conversation, "Make it high priority")
         assert result["state"] == "completed"
         assert result["reply"] == "Which task do you mean, One or Two?"
-        assert store.require_task(one.task_id).priority == 0
-        assert store.require_task(two.task_id).priority == 0
+        assert store.require_work_item(one.task_id).priority == 0
+        assert store.require_work_item(two.task_id).priority == 0
         state = load_state(store, conversation)
         assert state.pending_clarification is not None
         assert state.pending_clarification["question"].startswith("Which task")
@@ -306,8 +308,8 @@ class TestInterpretationSemantics:
     ) -> None:
         harness, fake = local
         store = harness.orchestrator.store
-        store.create_task(title="One", conversation_id=conversation)
-        two = store.create_task(title="Two", conversation_id=conversation)
+        store.create_work_item(title="One", conversation_id=conversation)
+        two = store.create_work_item(title="Two", conversation_id=conversation)
 
         def responder(prompt: str, index: int) -> str:
             if index == 1:
@@ -317,7 +319,7 @@ class TestInterpretationSemantics:
                     clarification_question="Which task, One or Two?",
                 )
             return interp(
-                "update_task",
+                "update_work_item",
                 [op_update_task(two.task_id, two.version, priority=90)],
             )
 
@@ -326,8 +328,8 @@ class TestInterpretationSemantics:
         assert load_state(store, conversation).pending_clarification is not None
         result = harness.say(conversation, "Two")
         assert result["state"] == "completed"
-        assert store.require_task(two.task_id).priority == 90
-        assert len(store.list_tasks(conversation_id=conversation)) == 2
+        assert store.require_work_item(two.task_id).priority == 90
+        assert len(store.list_work_items(conversation_id=conversation)) == 2
         assert load_state(store, conversation).pending_clarification is None
         prompt = fake.prompts[1]
         assert "PENDING_CLARIFICATION" in prompt
@@ -335,23 +337,27 @@ class TestInterpretationSemantics:
         assert "Make it high priority" in prompt
         assert "<USER_UTTERANCE>\nTwo\n</USER_UTTERANCE>" in prompt
 
-    def test_non_actionable_sentence_is_noop(
+    def test_non_actionable_sentence_is_answered_without_work_item(
         self, local, conversation: str
     ) -> None:
         harness, fake = local
-        fake.replies = [interp("noop")]
+        fake.replies = [
+            interp("answer", answer="It is a nice day.")
+        ]
         result = harness.say(conversation, "Hello there, nice weather today")
         assert result["state"] == "completed"
-        assert harness.orchestrator.store.list_tasks() == []
-        assert "no_op" in audit_outcomes(harness)
+        assert result["reply"] == "It is a nice day."
+        assert harness.orchestrator.store.list_work_items() == []
+        assert harness.orchestrator.store.list_missions() == []
+        assert "answered" in audit_outcomes(harness)
 
     def test_two_distinct_explicit_changes_emit_only_those_changes(
         self, local, conversation: str
     ) -> None:
         harness, fake = local
         store = harness.orchestrator.store
-        first = store.create_task(title="Alpha", conversation_id=conversation)
-        second = store.create_task(title="Beta", conversation_id=conversation)
+        first = store.create_work_item(title="Alpha", conversation_id=conversation)
+        second = store.create_work_item(title="Beta", conversation_id=conversation)
         fake.replies = [
             interp(
                 "mixed",
@@ -367,17 +373,17 @@ class TestInterpretationSemantics:
         )
         assert result["state"] == "completed"
         assert result["task_id"] == first.task_id
-        assert store.require_task(first.task_id).priority == 90
-        assert store.require_task(second.task_id).title == "Beta 2"
-        assert store.require_task(first.task_id).title == "Alpha"
-        assert store.require_task(second.task_id).priority == 0
+        assert store.require_work_item(first.task_id).priority == 90
+        assert store.require_work_item(second.task_id).title == "Beta 2"
+        assert store.require_work_item(first.task_id).title == "Alpha"
+        assert store.require_work_item(second.task_id).priority == 0
         applied = [
             event["data"]
             for event in harness.orchestrator.audit(limit=100)
             if event["event_type"] == "local_interpretation_outcome"
             and event["data"].get("outcome") == "applied"
         ]
-        assert applied[-1]["operations"] == ["update_task", "update_task"]
+        assert applied[-1]["operations"] == ["update_work_item", "update_work_item"]
 
     def test_repeating_an_already_satisfied_request_is_noop(
         self, local, conversation: str
@@ -387,20 +393,20 @@ class TestInterpretationSemantics:
 
         def responder(prompt: str, index: int) -> str:
             if index == 1:
-                return interp("create_task", [op_create_task("Write tests")])
-            task = store.list_tasks(conversation_id=conversation)[0]
+                return interp("create_work_item", [op_create_task("Write tests")])
+            task = store.list_work_items(conversation_id=conversation)[0]
             return interp(
-                "update_task",
+                "update_work_item",
                 [op_update_task(task.task_id, task.version, priority=90)],
             )
 
         fake.responder = responder
         first = harness.say(conversation, "Create a task to write tests")
         harness.say(conversation, "Make it high priority")
-        assert store.require_task(first["task_id"]).version == 2
+        assert store.require_work_item(first["task_id"]).version == 2
         repeat = harness.say(conversation, "Make it high priority")
         assert repeat["state"] == "completed"
-        task = store.require_task(first["task_id"])
+        task = store.require_work_item(first["task_id"])
         assert task.version == 2
         assert task.priority == 90
         assert "no_op" in audit_outcomes(harness)
@@ -412,10 +418,10 @@ class TestStructuralAndSafetyValidation:
         "reply",
         [
             "not json at all",
-            '```json\n{"intent":"noop","operations":[],'
+            '```json\n{"intent":"answer","operations":[],'
             '"clarification_required":false,"clarification_question":null}\n```',
-            'Here is the answer: {"intent":"noop"}',
-            '{"intent":"noop","operations":[]} trailing prose',
+            'Here is the answer: {"intent":"answer"}',
+            '{"intent":"answer","operations":[]} trailing prose',
         ],
     )
     def test_malformed_json_is_rejected(
@@ -425,7 +431,7 @@ class TestStructuralAndSafetyValidation:
         fake.replies = [reply]
         result = harness.say(conversation, "Create a task")
         assert result["state"] == "failed"
-        assert harness.orchestrator.store.list_tasks() == []
+        assert harness.orchestrator.store.list_work_items() == []
         assert "invalid_model_output" in audit_outcomes(harness)
 
     def test_missing_required_keys_are_rejected(self) -> None:
@@ -433,7 +439,7 @@ class TestStructuralAndSafetyValidation:
             parse_interpretation(
                 json.dumps(
                     {
-                        "intent": "noop",
+                        "intent": "answer",
                         "operations": [],
                         "clarification_required": False,
                     }
@@ -445,7 +451,7 @@ class TestStructuralAndSafetyValidation:
             parse_interpretation(
                 json.dumps(
                     {
-                        "intent": "noop",
+                        "intent": "answer",
                         "operations": [],
                         "clarification_required": False,
                         "clarification_question": None,
@@ -456,10 +462,10 @@ class TestStructuralAndSafetyValidation:
         with pytest.raises(InvalidModelOutput, match="unknown keys"):
             parse_interpretation(
                 interp(
-                    "create_task",
+                    "create_work_item",
                     [
                         {
-                            "operation": "create_task",
+                            "operation": "create_work_item",
                             "task": {"title": "x"},
                             "notes": "extra",
                         }
@@ -472,17 +478,17 @@ class TestStructuralAndSafetyValidation:
     ) -> None:
         harness, fake = local
         store = harness.orchestrator.store
-        existing = store.create_task(title="Keep me", conversation_id=conversation)
+        existing = store.create_work_item(title="Keep me", conversation_id=conversation)
         before = existing.to_dict()
         fake.replies = [
             interp(
-                "update_task",
+                "update_work_item",
                 [op_update_task("task-does-not-exist", 1, priority=90)],
             )
         ]
         result = harness.say(conversation, "Make it high priority")
         assert result["state"] == "failed"
-        assert store.require_task(existing.task_id).to_dict() == before
+        assert store.require_work_item(existing.task_id).to_dict() == before
         assert "validation_failed" in audit_outcomes(harness)
 
     @pytest.mark.parametrize(
@@ -490,23 +496,23 @@ class TestStructuralAndSafetyValidation:
         [
             [
                 {
-                    "operation": "update_task",
-                    "target_task_id": "task-1",
+                    "operation": "update_work_item",
+                    "target_work_item_id": "task-1",
                     "expected_version": 1,
                     "changes": {"priority": 150},
                 }
             ],
             [
                 {
-                    "operation": "update_task",
-                    "target_task_id": "task-1",
+                    "operation": "update_work_item",
+                    "target_work_item_id": "task-1",
                     "expected_version": 1,
                     "changes": {"state": "teleported"},
                 }
             ],
             [
                 {
-                    "operation": "create_task",
+                    "operation": "create_work_item",
                     "task": {"title": "x", "risk": "extreme"},
                 }
             ],
@@ -517,24 +523,24 @@ class TestStructuralAndSafetyValidation:
     ) -> None:
         harness, fake = local
         store = harness.orchestrator.store
-        task = store.create_task(title="Original", conversation_id=conversation)
-        if operations[0].get("target_task_id"):
-            operations[0]["target_task_id"] = task.task_id
+        task = store.create_work_item(title="Original", conversation_id=conversation)
+        if operations[0].get("target_work_item_id"):
+            operations[0]["target_work_item_id"] = task.task_id
         fake.replies = [interp(operations[0]["operation"], operations)]
         result = harness.say(conversation, "Change something")
         assert result["state"] == "failed"
-        assert store.require_task(task.task_id).title == "Original"
-        assert len(store.list_tasks(conversation_id=conversation)) == 1
+        assert store.require_work_item(task.task_id).title == "Original"
+        assert len(store.list_work_items(conversation_id=conversation)) == 1
 
     def test_duplicate_operations_are_rejected(
         self, local, conversation: str
     ) -> None:
         harness, fake = local
         store = harness.orchestrator.store
-        task = store.create_task(title="Original", conversation_id=conversation)
+        task = store.create_work_item(title="Original", conversation_id=conversation)
         fake.replies = [
             interp(
-                "update_task",
+                "update_work_item",
                 [
                     op_update_task(task.task_id, task.version, priority=90),
                     op_update_task(task.task_id, task.version, priority=90),
@@ -543,17 +549,17 @@ class TestStructuralAndSafetyValidation:
         ]
         result = harness.say(conversation, "Make it high priority twice")
         assert result["state"] == "failed"
-        assert store.require_task(task.task_id).priority == 0
-        assert store.require_task(task.task_id).version == 1
+        assert store.require_work_item(task.task_id).priority == 0
+        assert store.require_work_item(task.task_id).version == 1
         fake.replies = [
             interp(
-                "create_task",
+                "create_work_item",
                 [op_create_task("Same"), op_create_task("Same")],
             )
         ]
         result = harness.say(conversation, "Create same twice")
         assert result["state"] == "failed"
-        assert len(store.list_tasks(conversation_id=conversation)) == 1
+        assert len(store.list_work_items(conversation_id=conversation)) == 1
 
     def test_clarification_with_mutation_is_rejected(
         self, local, conversation: str
@@ -570,7 +576,7 @@ class TestStructuralAndSafetyValidation:
         ]
         result = harness.say(conversation, "Create something")
         assert result["state"] == "failed"
-        assert store.list_tasks() == []
+        assert store.list_work_items() == []
         assert load_state(store, conversation).pending_clarification is None
         assert "invalid_model_output" in audit_outcomes(harness)
 
@@ -579,19 +585,19 @@ class TestStructuralAndSafetyValidation:
     ) -> None:
         harness, fake = local
         store = harness.orchestrator.store
-        first = store.create_task(title="A", conversation_id=conversation)
-        second = store.create_task(title="B", conversation_id=conversation)
+        first = store.create_work_item(title="A", conversation_id=conversation)
+        second = store.create_work_item(title="B", conversation_id=conversation)
         fake.replies = [
             interp(
-                "create_task",
+                "create_work_item",
                 [op_create_task("C", dependencies=["task-missing"])],
             )
         ]
         harness.say(conversation, "Create task C after missing task")
-        assert len(store.list_tasks(conversation_id=conversation)) == 2
+        assert len(store.list_work_items(conversation_id=conversation)) == 2
         fake.replies = [
             interp(
-                "update_task",
+                "update_work_item",
                 [
                     op_update_task(
                         second.task_id,
@@ -602,10 +608,10 @@ class TestStructuralAndSafetyValidation:
             )
         ]
         harness.say(conversation, "Make B depend on A")
-        assert store.require_task(second.task_id).dependencies == [first.task_id]
+        assert store.require_work_item(second.task_id).dependencies == [first.task_id]
         fake.replies = [
             interp(
-                "update_task",
+                "update_work_item",
                 [
                     op_update_task(
                         first.task_id,
@@ -617,19 +623,19 @@ class TestStructuralAndSafetyValidation:
         ]
         result = harness.say(conversation, "Make A depend on B")
         assert result["state"] == "failed"
-        assert store.require_task(first.task_id).dependencies == []
-        assert store.require_task(first.task_id).version == 1
+        assert store.require_work_item(first.task_id).dependencies == []
+        assert store.require_work_item(first.task_id).version == 1
 
     def test_failed_validation_leaves_state_unchanged(
         self, local, conversation: str
     ) -> None:
         harness, fake = local
         store = harness.orchestrator.store
-        task = store.create_task(title="Stable", conversation_id=conversation)
+        task = store.create_work_item(title="Stable", conversation_id=conversation)
         snapshot = task.to_dict()
         fake.replies = [
             interp(
-                "update_task",
+                "update_work_item",
                 [
                     op_update_task(task.task_id, task.version, priority=90),
                     op_update_task(task.task_id, task.version, title="Bad"),
@@ -638,58 +644,58 @@ class TestStructuralAndSafetyValidation:
         ]
         result = harness.say(conversation, "Change priority and title")
         assert result["state"] == "failed"
-        assert store.require_task(task.task_id).to_dict() == snapshot
+        assert store.require_work_item(task.task_id).to_dict() == snapshot
 
-    def test_approval_and_mission_gates_remain_effective(
+    def test_approval_gate_remains_effective_for_runnable_work(
         self, local, conversation: str
     ) -> None:
         harness, fake = local
         store = harness.orchestrator.store
         fake.replies = [
             interp(
-                "create_mission",
+                "create_work_item",
                 [
-                    {
-                        "operation": "create_mission",
-                        "mission": {
-                            "goal": "Rewrite deployment",
-                            "plan": ["Rewrite it"],
-                            "acceptance_criteria": ["deploy works"],
-                            "risk": "high",
-                        },
-                    }
+                    op_create_work_item(
+                        "Rewrite deployment",
+                        runnable=True,
+                        risk="high",
+                        acceptance_criteria=["deploy works"],
+                    )
                 ],
             )
         ]
         result = harness.say(conversation, "Rewrite the deployment")
         assert result["state"] == "completed"
-        mission_id = result["mission_id"]
-        mission = store.require_mission(mission_id)
+        run_id = result["run_id"]
+        mission = store.require_mission(run_id)
         assert mission.state == "awaiting_user_approval"
+        work_item = store.require_work_item(result["work_item_id"])
+        assert work_item.runnable is True
         audit_types = {
             item["event_type"] for item in harness.orchestrator.audit(limit=100)
         }
-        assert "mission_created" in audit_types
-        approved = harness.orchestrator.approve(mission_id)
-        mission = store.require_mission(mission_id)
+        assert "work_item_created" in audit_types
+        assert "run_created" in audit_types
+        approved = harness.orchestrator.approve(run_id)
+        mission = store.require_mission(run_id)
         assert mission.metadata.get("approval")
         assert approved["state"] == "ready"
         fake.replies = [
             interp(
-                "update_mission",
+                "update_work_item",
                 [
-                    {
-                        "operation": "update_mission",
-                        "target_mission_id": mission_id,
-                        "expected_version": mission.revision,
-                        "changes": {"goal": "Something else"},
-                    }
+                    op_update_work_item(
+                        work_item.work_item_id,
+                        work_item.version,
+                        title="Something else",
+                    )
                 ],
             )
         ]
-        failed = harness.say(conversation, "Change the mission goal")
+        failed = harness.say(conversation, "Change the work item title")
         assert failed["state"] == "failed"
-        assert store.require_mission(mission_id).goal == "Rewrite deployment"
+        unchanged = store.require_work_item(work_item.work_item_id)
+        assert unchanged.title == "Rewrite deployment"
 
 
 class TestOrderingAndIsolation:
@@ -700,13 +706,13 @@ class TestOrderingAndIsolation:
         store = harness.orchestrator.store
 
         def responder(prompt: str, index: int) -> str:
-            tasks = store.list_tasks(conversation_id=conversation)
+            tasks = store.list_work_items(conversation_id=conversation)
             if index == 1:
-                return interp("create_task", [op_create_task("First task")])
+                return interp("create_work_item", [op_create_task("First task")])
             assert tasks, "the second utterance ran before the first committed"
             task = tasks[0]
             return interp(
-                "update_task",
+                "update_work_item",
                 [op_update_task(task.task_id, task.version, priority=90)],
             )
 
@@ -715,7 +721,7 @@ class TestOrderingAndIsolation:
         orchestrator.say(conversation, "Create a task called First task")
         orchestrator.say(conversation, "Make it high priority")
         harness.drain()
-        tasks = store.list_tasks(conversation_id=conversation)
+        tasks = store.list_work_items(conversation_id=conversation)
         assert len(tasks) == 1
         assert tasks[0].priority == 90
         assert tasks[0].version == 2
@@ -772,20 +778,20 @@ class TestOrderingAndIsolation:
             "conversation_id"
         ]
         fake.replies = [
-            interp("create_task", [op_create_task("Task one")]),
-            interp("create_task", [op_create_task("Task two")]),
-            interp("noop"),
+            interp("create_work_item", [op_create_task("Task one")]),
+            interp("create_work_item", [op_create_task("Task two")]),
+            interp("answer", answer="Nothing new."),
             interp(
                 "clarify",
                 clarification_required=True,
                 clarification_question="Which task?",
             ),
-            interp("noop"),
+            interp("answer", answer="Hello."),
         ]
         harness.say(one, "Create task one")
         harness.say(two, "Create task two")
-        one_task = store.list_tasks(conversation_id=one)[0]
-        two_task = store.list_tasks(conversation_id=two)[0]
+        one_task = store.list_work_items(conversation_id=one)[0]
+        two_task = store.list_work_items(conversation_id=two)[0]
         # Each conversation's context contains only its own active entity.
         harness.say(two, "Any update?")
         assert two_task.task_id in fake.prompts[2]
@@ -804,7 +810,7 @@ class TestOrderingAndIsolation:
         harness, fake = local
         fake.replies = [
             interp(
-                "create_task",
+                "create_work_item",
                 [op_create_task("Persist active")],
                 clarification_required=False,
                 clarification_question=None,
@@ -820,7 +826,7 @@ class TestOrderingAndIsolation:
                 reopened, conversation, "Make it high priority"
             )
             assert context.active_entity is not None
-            assert context.active_entity["task_id"] == result["task_id"]
+            assert context.active_entity["work_item_id"] == result["task_id"]
             assert context.relevant_entities
         finally:
             reopened.close()
@@ -832,14 +838,14 @@ class TestProviderOutcomes:
     ) -> None:
         harness, fake = local
         supervisor = harness.set_supervisor(
-            interp("create_task", [op_create_task("Fallback task")])
+            interp("create_work_item", [op_create_task("Fallback task")])
         )
         fake.fail = LocalProviderUnavailable("Magnitude is not reachable")
         result = harness.say(conversation, "Create a task")
         assert result["state"] == "failed"
         assert "not reachable" in result["reply"]
         assert "provider_unavailable" in audit_outcomes(harness)
-        assert harness.orchestrator.store.list_tasks() == []
+        assert harness.orchestrator.store.list_work_items() == []
         assert supervisor.requests == []
 
     def test_model_timeout_and_generation_failure_are_normalized(
@@ -854,7 +860,7 @@ class TestProviderOutcomes:
         second = harness.say(conversation, "Create another task")
         assert second["state"] == "failed"
         assert "generation_failure" in audit_outcomes(harness)
-        assert harness.orchestrator.store.list_tasks() == []
+        assert harness.orchestrator.store.list_work_items() == []
 
     def test_prompt_contains_compact_context_only(
         self, local, conversation: str
@@ -862,12 +868,12 @@ class TestProviderOutcomes:
         harness, fake = local
         store = harness.orchestrator.store
         for index in range(8):
-            store.create_task(
+            store.create_work_item(
                 title=f"Unrelated old task {index}",
                 description="secret old description " * 50,
                 conversation_id=conversation,
             )
-        fake.replies = [interp("noop")]
+        fake.replies = [interp("answer", answer="Hello there.")]
         harness.say(conversation, "Hello")
         prompt = fake.prompts[0]
         assert "Local Interpretation Prompt Template" in prompt
@@ -880,7 +886,7 @@ class TestProviderOutcomes:
         assert "secret old description" not in prompt
         assert "<USER_UTTERANCE>\nHello\n</USER_UTTERANCE>" in prompt
         # The static template file is loaded at runtime and not duplicated.
-        assert "You interpret **one new user utterance**" in prompt
+        assert "You are the local router and conversational assistant" in prompt
         data = [
             event["data"]
             for event in harness.orchestrator.audit(limit=100)
@@ -906,13 +912,13 @@ class TestProviderOutcomes:
     ) -> None:
         harness, fake = local
         store = harness.orchestrator.store
-        old = store.create_task(
+        old = store.create_work_item(
             title="Unique named task",
             description="important",
             priority=60,
             conversation_id=conversation,
         )
-        active = store.create_task(
+        active = store.create_work_item(
             title="Recent active", conversation_id=conversation
         )
         store.set_preference(
@@ -927,7 +933,7 @@ class TestProviderOutcomes:
                 "pending_clarification": None,
             },
         )
-        fake.replies = [interp("noop")]
+        fake.replies = [interp("answer", answer="Here is what I know.")]
         harness.say(conversation, "Tell me about Unique named task")
         prompt = fake.prompts[0]
         assert old.task_id in prompt
@@ -942,7 +948,7 @@ class TestProviderOutcomes:
         store = harness.orchestrator.store
         refs = []
         for index in range(12):
-            task = store.create_task(
+            task = store.create_work_item(
                 title=f"Task {index}", conversation_id=conversation
             )
             refs.append({"type": "task", "id": task.task_id})

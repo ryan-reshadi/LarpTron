@@ -162,8 +162,10 @@ class CommandService:
             status = self.policy_status()
             lines.append(
                 "Inference: "
-                f"{status.get('default_state', 'PAID_INFERENCE_DISABLED')} · "
-                f"local inference {status.get('local_inference', 'disabled')}"
+                f"{status.get('default_state', 'ZERO_COST_ONLY')} · "
+                f"paid {status.get('paid_inference', 'disabled')} · "
+                "local reasoning "
+                f"{status.get('local_inference', 'disabled_for_reasoning')}"
             )
         return CommandOutcome(
             text="\n".join(lines),

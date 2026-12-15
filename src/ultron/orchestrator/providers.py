@@ -1,9 +1,11 @@
-"""Provider/model registry and the zero-spend policy.
+"""Provider/model registry and the strict zero-cost policy.
 
 The registry describes which hosted models OpenUltron may call and what they
-support. The policy is the single gate in front of every inference request:
-default state is ``PAID_INFERENCE_DISABLED``, local inference is refused, and
-an unknown cost classification fails closed.
+support. The policy is the single gate in front of every remote inference
+request: only models explicitly classified as ``free`` hosted inference are
+allowed. Paid, unknown-cost and local reasoning models are always blocked.
+Local conversational inference runs only through the loopback Magnitude
+Nemotron interpreter, never through this registry.
 """
 
 from __future__ import annotations
@@ -47,11 +49,9 @@ class ProviderUnavailable(PolicyViolation):
 
 class CostDecision(str, Enum):
     ALLOWED = "allowed"
-    BLOCKED_PAID_DISABLED = "blocked_paid_inference_disabled"
-    BLOCKED_PAID_UNAUTHORIZED = "blocked_paid_not_authorized"
-    BLOCKED_LOCAL = "blocked_local_inference"
+    BLOCKED_PAID = "blocked_paid_inference"
+    BLOCKED_LOCAL = "blocked_local_reasoning"
     BLOCKED_UNKNOWN_COST = "blocked_cost_unknown"
-    BLOCKED_UNVERIFIED_FREE = "blocked_free_not_verified"
 
 
 @dataclass(frozen=True)
@@ -268,7 +268,6 @@ class ModelRegistry:
 class CostVerdict:
     decision: CostDecision
     reason: str = ""
-    requires_user_authorization: bool = False
 
     @property
     def allowed(self) -> bool:
@@ -285,64 +284,32 @@ class CostVerdict:
             "allowed": self.allowed,
             "decision": self.decision.value,
             "reason": self.reason,
-            "requires_user_authorization": self.requires_user_authorization,
         }
 
 
 class ZeroSpendPolicy:
-    """The one gate before inference. Default deny for anything that can bill."""
+    """The one gate before remote inference. Only free hosted models pass."""
 
     def __init__(self, config: OrchestratorConfig, store: Any = None) -> None:
         self.config = config
         self.store = store
-
-    def _authorized_in_store(self, entry: ModelEntry) -> bool:
-        if self.store is None:
-            return False
-        for row in self.store.paid_authorizations():
-            if not row["authorized"]:
-                continue
-            if row["provider"] != entry.provider:
-                continue
-            if row["model"] in {"*", entry.model}:
-                return True
-        return False
 
     def decide(self, entry: ModelEntry) -> CostVerdict:
         provider = entry.provider.strip().lower()
         if provider in LOCAL_PROVIDER_NAMES:
             return CostVerdict(
                 CostDecision.BLOCKED_LOCAL,
-                f"{entry.label} is local inference; OpenUltron does not run a "
-                "local model for reasoning",
+                f"{entry.label} is local reasoning; OpenUltron uses local "
+                "Magnitude only for text interpretation",
             )
         if entry.cost_class == COST_FREE:
             return CostVerdict(CostDecision.ALLOWED)
         if entry.cost_class == COST_PAID:
-            if not self.config.paid_inference_authorized:
-                return CostVerdict(
-                    CostDecision.BLOCKED_PAID_DISABLED,
-                    f"{entry.label} is paid and paid inference is disabled "
-                    "(set ULTRON_PAID_INFERENCE_AUTHORIZED=1 with "
-                    "ULTRON_PAID_INFERENCE_PROVIDERS)",
-                    True,
-                )
-            if provider not in {
-                name.strip().lower() for name in self.config.authorized_providers
-            }:
-                return CostVerdict(
-                    CostDecision.BLOCKED_PAID_UNAUTHORIZED,
-                    f"{entry.label} is paid; provider {entry.provider} is not in "
-                    "ULTRON_PAID_INFERENCE_PROVIDERS",
-                    True,
-                )
-            if not self._authorized_in_store(entry):
-                return CostVerdict(
-                    CostDecision.BLOCKED_PAID_UNAUTHORIZED,
-                    f"{entry.label} is paid and has no recorded authorization",
-                    True,
-                )
-            return CostVerdict(CostDecision.ALLOWED, "paid provider authorized")
+            return CostVerdict(
+                CostDecision.BLOCKED_PAID,
+                f"{entry.label} is paid; the zero-cost policy blocks all "
+                "paid inference",
+            )
         return CostVerdict(
             CostDecision.BLOCKED_UNKNOWN_COST,
             f"{entry.label} has no verified cost classification; refusing to guess",
@@ -374,12 +341,11 @@ class ZeroSpendPolicy:
 
     def status(self) -> dict[str, Any]:
         return {
-            "paid_inference_authorized": self.config.paid_inference_authorized,
-            "default_state": "PAID_INFERENCE_DISABLED"
-            if not self.config.paid_inference_authorized
-            else "PAID_INFERENCE_AUTHORIZED",
-            "authorized_providers": list(self.config.authorized_providers),
-            "local_inference": "disabled",
+            "policy": "zero_cost_only",
+            "default_state": "ZERO_COST_ONLY",
+            "paid_inference": "disabled",
+            "local_inference": "disabled_for_reasoning",
+            "local_interpretation": "magnitude_loopback",
             "unknown_cost": "blocked",
         }
 
@@ -407,7 +373,8 @@ def select_model(
         available = ", ".join(entry.label for entry in registry.entries()) or "none"
         raise ProviderUnavailable(
             f"no eligible free hosted model for the {role} role "
-            f"(registered: {available}); paid and local inference stay disabled"
+            f"(registered: {available}); paid, unknown and local reasoning "
+            "models stay disabled"
         )
     return candidates[0]
 

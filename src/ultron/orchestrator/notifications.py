@@ -252,6 +252,11 @@ def build_completion_packet(store: Any, mission: Any) -> dict[str, Any]:
         if isinstance(mission.result, Mapping)
         else None
     )
+    executive_summary = ""
+    if isinstance(review, Mapping):
+        executive_summary = _clip(
+            review.get("executive_summary"), 280
+        )
     if isinstance(review, Mapping) and (
         review.get("verdict") or review.get("summary")
     ):
@@ -317,6 +322,20 @@ def build_completion_packet(store: Any, mission: Any) -> dict[str, Any]:
         summary = f"Mission '{title}' was rejected."
         if reason:
             summary += f" {_clip(reason, 220)}"
+    if not executive_summary:
+        if status == "completed":
+            executive_summary = _clip(summary, 260)
+        elif reason:
+            executive_summary = _clip(reason, 240)
+        else:
+            executive_summary = _clip(
+                {
+                    "failed": "The run failed.",
+                    "cancelled": "The run was cancelled.",
+                    "rejected": "The run was rejected.",
+                }.get(status, "The run finished."),
+                240,
+            )
 
     return {
         "job_id": mission.mission_id,
@@ -327,6 +346,7 @@ def build_completion_packet(store: Any, mission: Any) -> dict[str, Any]:
         "conversation_id": mission.conversation_id,
         "completed_at": float(mission.updated_at or time.time()),
         "summary": _clip(summary, MAX_SUMMARY_CHARS),
+        "executive_summary": executive_summary,
         "details": details[:MAX_DETAILS],
         "artifacts": artifacts[:MAX_ARTIFACTS],
     }
@@ -336,11 +356,13 @@ def notification_body(packet: Mapping[str, Any]) -> str:
     """A concise heads-up. It never pastes raw output or a long summary."""
     title = _clip(packet.get("title"), 120)
     status = str(packet.get("status") or "")
+    executive_summary = _clip(packet.get("executive_summary"), 240)
     if status == "completed":
-        body = (
-            f"Mission '{title}' is finished. "
-            "I have a summary and the key details ready if you want them."
-        )
+        body = f"Mission '{title}' is finished."
+        if executive_summary:
+            body += f" {executive_summary}"
+        else:
+            body += " I have a summary and the key details ready if you want them."
     elif status == "failed":
         body = (
             f"Mission '{title}' failed. "
@@ -557,8 +579,10 @@ def _reply_from_packet(
         if isinstance(item, Mapping)
     ]
     if topic == "summary":
+        executive_summary = str(packet.get("executive_summary") or "").strip()
         return (
-            f"Mission '{title}' status: {status}. {summary}"
+            f"Mission '{title}' status: {status}. "
+            f"{executive_summary or summary}"
         )[:MAX_REPLY_CHARS], True
     if topic == "details":
         if not details:

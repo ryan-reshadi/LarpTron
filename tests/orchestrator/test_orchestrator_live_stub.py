@@ -81,6 +81,10 @@ def _review_pass() -> str:
             "verdict": "pass",
             "findings": [],
             "summary": "the change matches the request",
+            "executive_summary": (
+                "Created the requested file and verified it matches "
+                "the acceptance criteria."
+            ),
         }
     )
 
