@@ -473,7 +473,12 @@ class ChangeIntegrationManager:
 
             record.move(ChangeStatus.TESTING, reason="deterministic checks")
             self.store.save(record)
-            evidence = self._run_checks(staging)
+            try:
+                evidence = self._run_checks(staging)
+            except RuntimeError as exc:
+                # The runner refused to start a check, or the canonical project
+                # changed under one. Both are checked failures, not crashes.
+                return self._fail(record, f"a project check was stopped: {exc}")
             record.proposal.test_evidence = evidence
             record.validation["checks"] = [item.to_dict() for item in evidence]
             failed = [item for item in evidence if item.passed is False]

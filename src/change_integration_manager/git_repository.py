@@ -4,10 +4,17 @@ Staging is a detached worktree at the accepted revision. A failed check
 removes the worktree and leaves the accepted branch untouched. Integration is
 a fast-forward only: if the accepted branch moved, the fast-forward fails and
 the change is revalidated instead of overwriting another agent's work.
+
+A check starts in the staging tree, but that is not a filesystem boundary: the
+same account can still reach absolute paths, and a relative path with enough
+levels reaches any directory the account can reach. What this module adds is
+detection of the one write that matters most: a check that changes the
+canonical project or its Git directory fails the change before integration.
 """
 
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 import shutil
@@ -23,6 +30,26 @@ from change_integration_manager.contracts import PatchOutcome, TestEvidence
 
 CONFLICT_MARKERS = ("CONFLICT", "patch does not apply", "does not exist in index")
 _SHA = re.compile(r"^[0-9a-f]{7,64}$")
+
+
+def _digest_text(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8", "replace")).hexdigest()
+
+
+def _digest_file(path: Path) -> str:
+    try:
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+    except OSError:
+        return "absent"
+
+
+def _inside(path: str | Path, parent: str | Path) -> bool:
+    """True when ``path`` is ``parent`` or below it. Case-aware on Windows."""
+    child = os.path.normcase(os.path.normpath(str(Path(path).resolve())))
+    base = os.path.normcase(os.path.normpath(str(Path(parent).resolve())))
+    if child == base:
+        return True
+    return child.startswith(base.rstrip("\\/") + os.sep)
 
 
 def _kill_process_tree(process: subprocess.Popen) -> None:
@@ -157,8 +184,19 @@ class GitRepository:
     def create_staging(self, project_id: str, base_revision: str) -> str:
         if not _SHA.match(base_revision):
             raise RepositoryError(f"invalid base revision {base_revision!r}")
+        project = self.project_root(project_id)
         root = self.staging_root
         if root:
+            resolved_root = Path(root).expanduser().resolve()
+            # ``..`` from a worktree reaches the staging root. Inside the project
+            # that would put the source checkout one level up from the check.
+            # Check before mkdir so a refused setting leaves nothing behind.
+            if _inside(resolved_root, project):
+                raise RepositoryError(
+                    f"the staging root {resolved_root} is inside the project "
+                    f"{project}; staging must live outside the canonical "
+                    "checkout so a relative path cannot reach it"
+                )
             Path(root).mkdir(parents=True, exist_ok=True)
         path = tempfile.mkdtemp(
             prefix=f"cim-{project_id.replace('/', '-')[:20]}-",
@@ -169,7 +207,7 @@ class GitRepository:
         try:
             self._run(
                 ["worktree", "add", "--detach", path, base_revision],
-                cwd=self.project_root(project_id),
+                cwd=project,
             )
         except RepositoryError:
             shutil.rmtree(path, ignore_errors=True)
@@ -310,6 +348,103 @@ class GitRepository:
         )
         return self.head(project_id)
 
+    # -- canonical project integrity -------------------------------------
+    def _git_dir(self, project: str) -> Path:
+        stdout = self._run(
+            ["rev-parse", "--git-dir"], cwd=project, check=False
+        ).stdout.strip()
+        if not stdout:
+            raise RepositoryError(f"cannot read the Git directory of {project}")
+        location = Path(stdout)
+        if not location.is_absolute():
+            location = Path(project) / location
+        return location
+
+    def project_fingerprint(self, project: str) -> dict[str, str]:
+        """Observable state of the canonical checkout and its Git directory.
+
+        A staging worktree shares the project's object store, config and hooks,
+        so a check can change the canonical repository even when its own working
+        directory is elsewhere. Each value is cheap to read before and after a
+        check. The index file and loose objects are not covered: a check that
+        only writes objects, or hides a change from ``git status`` through the
+        index, is not detected.
+        """
+        git_dir = self._git_dir(project)
+        hooks = git_dir / "hooks"
+        hook_digest = hashlib.sha256()
+        if hooks.is_dir():
+            for entry in sorted(hooks.iterdir()):
+                if entry.is_file():
+                    hook_digest.update(entry.name.encode("utf-8", "replace"))
+                    hook_digest.update(_digest_file(entry).encode("ascii"))
+        return {
+            "head": self._run(
+                ["rev-parse", "HEAD"], cwd=project, check=False
+            ).stdout.strip(),
+            "worktree": _digest_text(
+                self._run(
+                    ["status", "--porcelain=v1"], cwd=project, check=False
+                ).stdout
+            ),
+            "refs": _digest_text(
+                self._run(
+                    ["for-each-ref", "--format=%(refname) %(objectname)"],
+                    cwd=project,
+                    check=False,
+                ).stdout
+            ),
+            "worktrees": _digest_text(
+                self._run(
+                    ["worktree", "list", "--porcelain"], cwd=project, check=False
+                ).stdout
+            ),
+            "config": _digest_file(git_dir / "config"),
+            "hooks": hook_digest.hexdigest(),
+        }
+
+    def _check_workspace(self, staging_path: str) -> tuple[Path, str]:
+        """Resolve the staging tree and the project a check would run against.
+
+        Fails closed: the check must start in a real directory that is a
+        worktree of a known project, and that directory must not be the project
+        itself or sit inside it.
+        """
+        staging = Path(staging_path)
+        if not staging.is_dir():
+            raise RepositoryError(
+                f"the staging tree {staging_path} does not exist; "
+                "refusing to run a check"
+            )
+        resolved = staging.resolve()
+        project = self._project_for_staging(str(resolved))
+        if not project:
+            raise RepositoryError(
+                f"the staging tree {resolved} is not a worktree of a known "
+                "project; refusing to run a check"
+            )
+        if _inside(resolved, project):
+            raise RepositoryError(
+                f"the staging tree {resolved} resolves inside the canonical "
+                f"project {project}; refusing to run a check there"
+            )
+        return resolved, project
+
+    def _refuse_if_project_changed(
+        self, before: Mapping[str, str], project: str
+    ) -> None:
+        after = self.project_fingerprint(project)
+        changed = sorted(name for name in before if before[name] != after[name])
+        if not changed:
+            return
+        raise RepositoryError(
+            "the canonical project changed while a check ran "
+            f"({', '.join(changed)}); a check must not write to the project "
+            "or its Git directory. Run `git -C "
+            f"{project} status`, undo the change, and resubmit; the change "
+            "was not integrated"
+        )
+
     # -- test/CI helper -------------------------------------------------
     def run_checks(
         self,
@@ -320,17 +455,34 @@ class GitRepository:
     ) -> list[TestEvidence]:
         """Run configured checks with a shell, one at a time.
 
-        Each check runs in the staging tree, with the minimal allowlisted
-        environment from ``check_env`` and a bounded timeout. A check can read
-        the staging tree; it cannot see the server's credentials or reach the
-        canonical checkout through a relative path.
+        Each check starts in the staging tree, with the minimal allowlisted
+        environment from ``check_env`` and a bounded timeout. The working
+        directory is not a filesystem boundary: an absolute path, a deep
+        relative path or a link inside the tree still reaches whatever the
+        account can reach. Two things are enforced here instead: the check
+        cannot start in the canonical project, and the canonical project plus
+        its Git directory must be unchanged after each check, or the change
+        fails before integration.
         """
         limit = self.check_timeout if timeout is None else max(0.1, float(timeout))
+        resolved, project = self._check_workspace(staging_path)
+        before = self.project_fingerprint(project)
         environment = build_check_environment(
             passthrough=self.check_env_passthrough
         )
         evidence: list[TestEvidence] = []
         for command in commands:
+            if not Path(staging_path).is_dir():
+                raise RepositoryError(
+                    f"the staging tree {staging_path} disappeared during the "
+                    "checks; refusing to run the next check"
+                )
+            current = Path(staging_path).resolve()
+            if current != resolved:
+                raise RepositoryError(
+                    f"the staging tree moved from {resolved} to {current} "
+                    "during the checks; refusing to run the next check"
+                )
             started = time.monotonic()
             process = subprocess.Popen(  # noqa: S602 - configured project checks
                 command,
@@ -366,6 +518,7 @@ class GitRepository:
                     duration_seconds=time.monotonic() - started,
                 )
             )
+            self._refuse_if_project_changed(before, project)
         return evidence
 
 
