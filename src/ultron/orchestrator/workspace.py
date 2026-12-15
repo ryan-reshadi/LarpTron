@@ -252,19 +252,32 @@ class WorkspaceManager:
 
     def changed_files(self, workspace: str, base_revision: str) -> list[str]:
         self._mark_intent(workspace)
-        output = run_git(["diff", "--name-only", base_revision, "--"], cwd=workspace)
+        output = run_git(
+            ["diff", "--name-only", base_revision, "--", *_CHANGE_PATHSPECS],
+            cwd=workspace,
+        )
         return [line.strip() for line in output.splitlines() if line.strip()]
 
     def _mark_intent(self, workspace: str) -> None:
         """Include untracked files in the diff without staging their content."""
-        run_git(["add", "--intent-to-add", "-A"], cwd=workspace)
+        run_git(
+            ["add", "--intent-to-add", "-A", "--", *_CHANGE_PATHSPECS],
+            cwd=workspace,
+        )
 
     def diff(
         self, workspace: str, base_revision: str, *, max_chars: int = 400000
     ) -> str:
         self._mark_intent(workspace)
         patch = run_git(
-            ["diff", "--no-color", "--no-ext-diff", base_revision, "--"],
+            [
+                "diff",
+                "--no-color",
+                "--no-ext-diff",
+                base_revision,
+                "--",
+                *_CHANGE_PATHSPECS,
+            ],
             cwd=workspace,
         )
         if len(patch) > max_chars:
@@ -308,6 +321,25 @@ class WorkspaceManager:
             return os.path.getmtime(workspace)
         except OSError:
             return 0.0
+
+
+# Caches and test-run leftovers a model leaves in its worktree are not part of
+# a change. They are often binary (``.pyc``), which a patch cannot carry, and
+# would otherwise cause needless conflicts and revisions.
+_SCRATCH_EXCLUDES = (
+    ":(exclude,glob)**/__pycache__/**",
+    ":(exclude,glob)**/.pytest_cache/**",
+    ":(exclude,glob)**/.mypy_cache/**",
+    ":(exclude,glob)**/.ruff_cache/**",
+    ":(exclude,glob)**/node_modules/**",
+    ":(exclude,glob)**/*.pyc",
+    ":(exclude,glob)**/*.pyo",
+    ":(exclude,glob)**/.coverage",
+    ":(exclude,glob)**/.coverage.*",
+    ":(exclude,glob)**/.DS_Store",
+    ":(exclude,glob)**/Thumbs.db",
+)
+_CHANGE_PATHSPECS: tuple[str, ...] = (".", *_SCRATCH_EXCLUDES)
 
 
 def protected_from_config(config: Any) -> tuple[str, ...]:

@@ -31,6 +31,21 @@ from change_integration_manager.contracts import PatchOutcome, TestEvidence
 
 CONFLICT_MARKERS = ("CONFLICT", "patch does not apply", "does not exist in index")
 _SHA = re.compile(r"^[0-9a-f]{7,64}$")
+# Test and tool caches left in the staging tree by a project check are never
+# part of the change. Without these excludes `git add -A` commits them.
+_STAGING_EXCLUDES = (
+    ":(exclude,glob)**/__pycache__/**",
+    ":(exclude,glob)**/.pytest_cache/**",
+    ":(exclude,glob)**/.mypy_cache/**",
+    ":(exclude,glob)**/.ruff_cache/**",
+    ":(exclude,glob)**/node_modules/**",
+    ":(exclude,glob)**/*.pyc",
+    ":(exclude,glob)**/*.pyo",
+    ":(exclude,glob)**/.coverage",
+    ":(exclude,glob)**/.coverage.*",
+    ":(exclude,glob)**/.DS_Store",
+    ":(exclude,glob)**/Thumbs.db",
+)
 
 
 def _digest_text(text: str) -> str:
@@ -277,7 +292,9 @@ class GitRepository:
         # Verified again directly before Git writes: a staging tree replaced by
         # a link to the project would otherwise commit onto the branch.
         resolved = str(self._verified_staging(staging_path))
-        self._run(["add", "-A"], cwd=resolved)
+        self._run(
+            ["add", "-A", "--", ".", *_STAGING_EXCLUDES], cwd=resolved
+        )
         staged = self._run(
             ["diff", "--cached", "--name-only"], cwd=resolved
         ).stdout.strip()

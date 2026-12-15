@@ -123,6 +123,9 @@ Rules:
      "evidence":"file:line or test output","severity":"low|medium|high",
      "required_change":"..."}],"summary":"..."}
 5. "pass" means you found no blocking problem, not that the change is perfect.
+6. Do not call any tools, open files or run commands. The diff and raw test
+   output in the prompt are the complete evidence. Reply in one message with
+   the JSON object only.
 """
 
 

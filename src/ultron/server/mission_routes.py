@@ -37,11 +37,13 @@ class ConversationCreate(BaseModel):
 class ConversationMessage(BaseModel):
     text: str = Field(min_length=1, max_length=32000)
     message_id: str = ""
+    source: str = ""
 
 
 class SpeechMessage(BaseModel):
     transcript: str = Field(min_length=1, max_length=32000)
     message_id: str = ""
+    source: str = "external_transcription"
 
 
 class SpeakRequest(BaseModel):
@@ -58,7 +60,15 @@ def _handle(action: Callable[[], Any]) -> Any:
         return action()
     except OrchestratorError as exc:
         message = str(exc)
-        status = 404 if "no mission" in message.lower() else 409
+        lowered = message.lower()
+        status = (
+            404
+            if any(
+                prefix in lowered
+                for prefix in ("no mission", "no notification", "no conversation")
+            )
+            else 409
+        )
         raise HTTPException(status_code=status, detail=message) from exc
 
 
@@ -94,6 +104,12 @@ def create_mission_router(
     @router.get("/api/missions/providers")
     async def providers() -> dict[str, Any]:
         return _handle(lambda: service().providers())
+
+    @router.get("/api/missions/local-model")
+    async def local_model(probe: bool = False) -> dict[str, Any]:
+        return _handle(
+            lambda: service().local_interpretation_status(probe=probe)
+        )
 
     @router.get("/api/missions/audit")
     async def audit(
@@ -198,13 +214,78 @@ def create_mission_router(
 
         return _handle(action)
 
+    @router.get("/api/notifications")
+    async def list_notifications(
+        conversation_id: str = "",
+        unread_only: bool = False,
+        limit: int = 50,
+    ) -> dict[str, Any]:
+        def action() -> dict[str, Any]:
+            store = service().store
+            if conversation_id:
+                store.require_conversation(conversation_id)
+            items = store.list_notifications(
+                conversation_id=conversation_id or None,
+                unread_only=unread_only,
+                limit=max(1, min(limit, 200)),
+            )
+            return {
+                "notifications": items,
+                "unread": store.unread_notification_count(conversation_id),
+            }
+
+        return _handle(action)
+
+    @router.get("/api/conversations/{conversation_id}/notifications")
+    async def list_conversation_notifications(
+        conversation_id: str,
+        unread_only: bool = False,
+        limit: int = 50,
+    ) -> dict[str, Any]:
+        def action() -> dict[str, Any]:
+            store = service().store
+            store.require_conversation(conversation_id)
+            items = store.list_notifications(
+                conversation_id=conversation_id,
+                unread_only=unread_only,
+                limit=max(1, min(limit, 200)),
+            )
+            return {
+                "notifications": items,
+                "unread": store.unread_notification_count(conversation_id),
+            }
+
+        return _handle(action)
+
+    @router.post(
+        "/api/conversations/{conversation_id}/notifications/{notification_id}/read"
+    )
+    async def mark_notification_read(
+        conversation_id: str, notification_id: str
+    ) -> dict[str, Any]:
+        def action() -> dict[str, Any]:
+            store = service().store
+            store.require_conversation(conversation_id)
+            item = store.get_notification(notification_id)
+            if item is None or item.get("conversation_id") != conversation_id:
+                raise OrchestratorError(
+                    f"no notification {notification_id} in conversation "
+                    f"{conversation_id}"
+                )
+            return store.mark_notification_read(notification_id)
+
+        return _handle(action)
+
     @router.post("/api/conversations/{conversation_id}/messages", status_code=202)
     async def send_message(
         conversation_id: str, payload: ConversationMessage
     ) -> dict[str, Any]:
         return _handle(
             lambda: service().say(
-                conversation_id, payload.text, message_id=payload.message_id
+                conversation_id,
+                payload.text,
+                message_id=payload.message_id,
+                source=payload.source,
             )
         )
 
@@ -220,11 +301,12 @@ def create_mission_router(
                     "state": "muted",
                     "reason": "speech is muted in this conversation",
                 }
-            return orchestrator.conversations.submit_speech(
+            submitted = orchestrator.conversations.submit_speech(
                 conversation_id,
                 payload.transcript,
                 message_id=payload.message_id or None,
-            ).to_dict()
+            )
+            return submitted.to_dict()
 
         return _handle(action)
 

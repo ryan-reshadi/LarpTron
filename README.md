@@ -203,13 +203,15 @@ Without this, LarpTron answers with Ollama and `qwen2.5-coder:7b`.
 
 ## 6. Run it
 
-**Windows (desktop app with the orb):**
+**Windows (one command, cold start):**
+
+Double-click **`Start Ultron.cmd`** (or run `.venv\Scripts\python.exe -m ultron.launcher --open`). It loads `~/.openjarvis/orchestrator.env`, finds or starts the OpenCode service, starts the Ultron API and HUD, and opens **http://localhost:5173/ultron**. Progress and errors go to `~/.openjarvis/start.log`; API and HUD output go to `~/.openjarvis/server.log` and `~/.openjarvis/hud.log`. Set `ULTRON_NO_BROWSER=1` to skip opening the browser.
+
+The optional desktop voice UI (orb and tray icon, with OmniRoute) is still available separately:
 
 ```powershell
 .venv\Scripts\pythonw.exe -m ultron.ultron_desktop --open
 ```
-
-or double-click **`Start Ultron.cmd`**. This starts OmniRoute and the Ultron server hidden, shows the tray icon and floating orb, and opens the HUD. Right-click the orb or tray icon for options (mute mic, private offline voice, quit).
 
 **Any OS (server + HUD in the browser):**
 
@@ -234,6 +236,7 @@ Then open **http://localhost:5173/ultron**.
 | Empty replies from Nemotron | Leave `OMNIROUTE_REASONING` unset (default `none`). Reasoning mode spends the whole reply on hidden thinking. |
 | Provider keys "expired" after restart | Set a fixed `STORAGE_ENCRYPTION_KEY` in `~/.omniroute/.env` and re-enter the keys once. |
 | Slow first local reply | Normal: the model loads into memory once (10–20 s), then stays warm. |
+| "The files tools are switched off" in chat | Add `ULTRON_TOOLS_ALLOWED=files` to `~/.openjarvis/orchestrator.env`. Stop the running Ultron API (PowerShell: `Get-NetTCPConnection -LocalPort 8000 -State Listen | ForEach-Object { Stop-Process -Id $_.OwningProcess -Force }`), then run `Start Ultron.cmd` again. The launcher reuses a running API, so the restart is needed to load the new setting. |
 | `ultron gui` won't start after an update | Close any open `ultron chat` window (it locks `ultron.exe`) and run `uv sync` again. |
 
 Logs: `~/.openjarvis/desktop.log` (orb) and `~/.openjarvis/server.log` (server).

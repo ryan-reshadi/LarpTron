@@ -421,7 +421,7 @@ The stub binds an ephemeral port; the suite has run three times back to back
 from a fresh clone of `origin/main` with the same result.
 
 **Revisit when:** a real OpenCode server is available; keep the stub tests and
-add one live contract run.
+add one live contract run. *Done on 2026-12-15: see D-022.*
 
 ---
 
@@ -719,3 +719,100 @@ by the head comparison before the fast-forward.
 **Revisit when:** an OS boundary is available. Then add a test that an escape
 attempt is denied, and the fingerprint becomes a backstop instead of the
 control.
+
+---
+
+## D-022 The live adapter uses OpenCode 2.5.1's v2 API, rotates free models and cold starts from one command
+
+**Date:** 2026-12-15
+**Status:** accepted
+
+**Context:** OpenCode Desktop 2.5.1 on this PC serves the v2 HTTP API on a
+loopback port with HTTP Basic auth (user `opencode`; password in
+`~/.config/opencode/service.json`). The old adapter targeted older routes and a
+fixed `127.0.0.1:4096` URL, which on this PC belongs to another program. The
+free hosted models also enforce per-model usage limits.
+
+**Chosen approach:**
+
+- Routes: `GET /api/info`, `POST /api/session` (`title`, `agent`, `model`,
+  `location.directory`), `POST /api/session/{id}/prompt` (`{text}`; the system
+  prompt is prepended because v2 has no system field),
+  `POST /api/experimental/session/{id}/wait`,
+  `GET /api/session/{id}/message?order=asc&limit=200` with cursor pagination,
+  `POST /api/session/{id}/interrupt` and `DELETE /api/session/{id}`. The
+  implementer uses agent `build`; supervisor and reviewer use `plan`.
+- Discovery: an empty `ULTRON_OPENCODE_URL` asks the OpenCode CLI
+  (`service status`) for the running service. The CLI is looked up on PATH and
+  in the bundled OpenCode Desktop locations when it is not on PATH. Password
+  precedence: explicit value, `OPENCODE_PASSWORD`, `OPENCODE_SERVER_PASSWORD`,
+  `~/.config/opencode/service.json`. `ULTRON_OPENCODE_START_SERVER=1` still
+  starts a private `opencode serve` per workspace with a generated password.
+- Free models: `~/.openjarvis/orchestrator-models.json` lists ten verified free
+  OpenCode models, `cost_class: free`, `tools: true`. The reviewer runs through
+  `SessionRunner` like the other roles: a failed turn marks the model
+  unavailable and rotates across every eligible free model (not just two). The
+  reviewer prompt now asks for the JSON verdict in one message without tools,
+  because a tool-calling review needs a second model turn and free quotas are
+  small per model. Each role attempt closes its runtime when it returns (its
+  HTTP client, and any per-workspace server it started), and a cancelled turn
+  is recorded as cancelled instead of rotating or marking the model unavailable.
+  A provider error's `retryAfterMs` becomes the failed model's backoff window
+  (clamped to 24 hours) instead of the 60-second default.
+- Scratch artifacts: `__pycache__`, `.pytest_cache`, `.mypy_cache`,
+  `.ruff_cache`, `node_modules`, `*.pyc`, `*.pyo`, `.coverage*`, `.DS_Store` and
+  `Thumbs.db` are excluded from the workspace diff and from CIM's staging
+  commit. Before this fix, a model running tests left a binary `.pyc` in the
+  change (causing avoidable conflicts) and a check running pytest left `.pyc`
+  files in the integrated commit.
+- Cold start: `Start Ultron.cmd` runs `.venv\Scripts\pythonw.exe -m
+  ultron.launcher --open`. The launcher loads `~/.openjarvis/orchestrator.env`
+  as defaults, finds or starts the OpenCode service, starts or reuses the API
+  with `runtime=opencode` (restarting an idle API with another runtime), starts
+  or reuses the HUD, and opens `http://localhost:5173/ultron`. Only running jobs
+  count as busy; queued jobs are durable and do not block a restart. If no
+  shared service is reachable, the launcher passes
+  `ULTRON_OPENCODE_START_SERVER=1` to the API for private per-workspace servers
+  and logs that OpenCode will start per workspace. Logs:
+  `~/.openjarvis/start.log`, `server.log`, `hud.log`.
+
+**Why:** OpenCode Desktop updates independently and its CLI already knows the
+live port and password, so discovery beats a fixed URL. Rotation and the
+one-turn reviewer make limited free quotas usable without weakening the zero
+spend policy. Keeping caches out of diffs and commits makes the integrated
+change match what was proposed.
+
+**Rejected alternatives:** pinning `127.0.0.1:4096` (not OpenCode here); a
+single fixed model (one model's quota blocks review); editing OpenCode's global
+agent config to add a no-tool reviewer (intrusive, and the prompt is enough);
+committing everything in the staging tree (leaks check artifacts); treating a
+failed turn as a pass (forbidden; the mission stays blocked instead).
+
+**Evidence:** `tests/orchestrator/test_opencode_v2_runtime.py`,
+`tests/orchestrator/test_orchestrator_live_stub.py`,
+`tests/orchestrator/test_launcher.py`,
+`test_orchestrator_core.py::TestModelRotation::test_a_failed_reviewer_rotates_to_the_next_free_model`,
+`TestModelRotation::test_a_cancelled_turn_is_not_rotated_or_marked_unavailable`,
+`TestWorkspaces::test_test_run_artifacts_are_not_part_of_a_change` and
+`tests/cim/test_cim_file_shapes.py::TestFileShapes::test_check_artifacts_are_not_committed`.
+Full cold start was verified on 2026-12-15 with the OpenCode Desktop app
+closed, its background service stopped (`opencode-cli service status` reported
+`stopped`), and the API and HUD stopped. `Start Ultron.cmd` was launched through
+ShellExecute with `ULTRON_NO_BROWSER=1` (the browser-open step was skipped);
+`start.log` showed the launcher starting the OpenCode background
+service with the bundled CLI, `GET /api/info` returning 200 for OpenCode 2.5.1
+at `http://127.0.0.1:28894`, the API up with `runtime=opencode` and ten free
+models, the HUD up, and `Ultron startup complete`. Direct probes confirmed
+OpenCode `/api/info` 200, API `/api/missions/status` 200, ten free provider
+entries, HUD `/ultron` 200, and proxy `/v1/models` 200. The OpenCode Desktop
+app stayed closed; its background service ran on its own.
+Live mission `mission-2ecce07d8cde` (scratch Git repo, free model
+`nemotron-3.5-super-vl-free`) reached `accepted` with one implementer session,
+one integrated change and one reviewer session; acceptance checks were 6/6.
+A first scratch mission exposed the cache conflict, the reviewer quota failure
+and the reviewer tool-calling pattern; it was cancelled after the clean run and
+both scratch repositories were removed.
+
+**Revisit when:** OpenCode changes the v2 API or its free-model limits, or a
+paid authorized provider is added. Keep the shared-service discovery path first
+and the per-workspace server only as fallback.

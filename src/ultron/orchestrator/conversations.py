@@ -29,6 +29,10 @@ from ultron.orchestrator.models import (
     StaleVersion,
     new_id,
 )
+from ultron.orchestrator.notifications import (
+    resolve_background_followup,
+    resolve_completion_followup,
+)
 from ultron.orchestrator.providers import ProviderUnavailable
 from ultron.orchestrator.router import Command, parse_command
 
@@ -73,12 +77,14 @@ class ConversationManager:
         supervisor: Any = None,
         applier: Any = None,
         commands: Any = None,
+        local_interpreter: Any = None,
     ) -> None:
         self.store = store
         self.config = config
         self.supervisor = supervisor
         self.applier = applier
         self.commands = commands
+        self.local_interpreter = local_interpreter
 
     # -- conversations --------------------------------------------------
     def start(
@@ -123,6 +129,7 @@ class ConversationManager:
         modality: str = Modality.TYPED.value,
         message_id: str | None = None,
         reply_to: str = "",
+        source: str = "",
     ) -> SubmissionResult:
         """Accept one typed or spoken message. Never blocks on a model."""
         conversation = self.store.require_conversation(conversation_id)
@@ -139,31 +146,71 @@ class ConversationManager:
                 mission_id=existing.mission_ids[0] if existing.mission_ids else "",
             )
         raw = str(text or "")
+        source_name = str(source or "").strip().lower()
+        effective_modality = modality
+        if source_name in {
+            "external_transcription",
+            "transcription",
+            "transcribed_speech",
+            "speech",
+        }:
+            effective_modality = Modality.SPEECH.value
+        elif source_name in {"text", "typed"}:
+            effective_modality = Modality.TYPED.value
+        if effective_modality not in {m.value for m in Modality}:
+            effective_modality = Modality.TYPED.value
         message = self.store.add_message(
             conversation_id,
             role="user",
             content=raw,
-            modality=modality if modality in {m.value for m in Modality} else "typed",
+            modality=effective_modality,
             message_id=message_id,
             reply_to=reply_to,
         )
-        cleaned = " ".join(raw.strip().split())
-        if not cleaned:
+        if not raw.strip():
             failed = self.store.set_message_state(
                 message.message_id, MessageState.FAILED, error="the message is empty"
             )
+            reply = "The message was empty."
+            self._reply(conversation_id, reply)
             return SubmissionResult(
-                message=failed, state=failed.state, reply="The message was empty."
+                message=failed, state=failed.state, reply=reply
             )
-        if len(cleaned) > MAX_MESSAGE_CHARS:
-            cleaned = cleaned[:MAX_MESSAGE_CHARS]
-        if cleaned != raw:
-            self.store.update_message_content(message.message_id, cleaned)
+        if len(raw) > MAX_MESSAGE_CHARS:
+            failed = self.store.set_message_state(
+                message.message_id,
+                MessageState.FAILED,
+                error=(
+                    "the message is longer than "
+                    f"{MAX_MESSAGE_CHARS} characters"
+                ),
+            )
+            reply = (
+                "The message is longer than "
+                f"{MAX_MESSAGE_CHARS} characters."
+            )
+            self._reply(conversation_id, reply)
+            return SubmissionResult(
+                message=failed,
+                state=failed.state,
+                reply=reply,
+            )
         self.store.set_message_state(message.message_id, MessageState.NORMALIZED)
 
-        command = parse_command(cleaned)
+        command = parse_command(raw.strip())
         if command is not None and self.commands is not None:
             return self._run_command(command, conversation, message)
+
+        active = resolve_background_followup(self.store, conversation_id, raw)
+        if active is not None:
+            return self._answer_completion_followup(
+                conversation, message, active
+            )
+        followup = resolve_completion_followup(self.store, conversation_id, raw)
+        if followup is not None:
+            return self._answer_completion_followup(
+                conversation, message, followup
+            )
 
         request_id = new_id("interp")
         revision = conversation.revision
@@ -174,14 +221,26 @@ class ConversationManager:
             pending.message_id, MessageState.INTERPRETATION_PENDING
         )
         self.store.update_message_request(pending.message_id, request_id)
+        local_enabled = (
+            self.local_interpreter is not None
+            and getattr(self.local_interpreter, "enabled", False)
+        )
         self.store.append_audit(
             "message_routed",
             actor="openultron",
             subject_type="message",
             subject_id=message.message_id,
             conversation_id=conversation_id,
-            message="needs remote interpretation",
-            data={"modality": pending.modality, "revision": revision},
+            message=(
+                "needs local interpretation"
+                if local_enabled
+                else "needs remote interpretation"
+            ),
+            data={
+                "modality": pending.modality,
+                "revision": revision,
+                "source": source_name or pending.modality,
+            },
         )
         self.store.enqueue(
             lane="interactive",
@@ -211,6 +270,59 @@ class ConversationManager:
             transcript,
             modality=Modality.SPEECH.value,
             message_id=message_id,
+            source="external_transcription",
+        )
+
+    # -- deterministic completion follow-ups ----------------------------
+    def _answer_completion_followup(
+        self,
+        conversation: Conversation,
+        message: Message,
+        followup: dict[str, Any],
+    ) -> SubmissionResult:
+        self.store.set_message_state(
+            message.message_id, MessageState.ROUTED_DETERMINISTIC
+        )
+        mission_id = str(followup.get("mission_id") or "")
+        reply = str(followup.get("reply") or "")
+        assistant = self._reply(
+            conversation.conversation_id,
+            reply,
+            mission_ids=[mission_id] if mission_id else [],
+        )
+        self.store.set_message_state(
+            message.message_id,
+            MessageState.COMPLETED,
+            mission_ids=[mission_id] if mission_id else None,
+        )
+        kind = str(followup.get("kind") or "completion")
+        data = {
+            "notification_id": str(followup.get("notification_id") or ""),
+            "job_id": mission_id,
+            "topic": str(followup.get("topic") or ""),
+            "kind": kind,
+            "answered": bool(followup.get("answered")),
+            "clarification": bool(followup.get("clarification")),
+        }
+        self.store.append_audit(
+            "background_followup_answered"
+            if kind == "active"
+            else "completion_followup_answered",
+            actor="openultron",
+            subject_type="message",
+            subject_id=message.message_id,
+            conversation_id=conversation.conversation_id,
+            mission_id=mission_id,
+            message=data["topic"] or "follow-up",
+            data={**data, "reply_message": assistant.message_id},
+        )
+        self._update_summary(conversation.conversation_id, reply)
+        return SubmissionResult(
+            message=message,
+            state="completed",
+            reply=reply,
+            mission_id=mission_id,
+            data=data,
         )
 
     # -- deterministic commands -----------------------------------------
@@ -299,10 +411,17 @@ class ConversationManager:
             return {"handled": True, "status": "error", "error": str(exc)[:2000]}
 
     def _stale_reason(
-        self, message: Message, conversation: Conversation, revision: int
+        self,
+        message: Message,
+        conversation: Conversation,
+        revision: int,
+        *,
+        local: bool = False,
     ) -> str:
         if MessageState(message.state) is not MessageState.INTERPRETATION_PENDING:
             return f"the message is already {message.state}"
+        if local:
+            return ""
         if conversation.revision != revision:
             return "the conversation changed while the reply was pending"
         newer = [
@@ -329,10 +448,18 @@ class ConversationManager:
         message = self.store.get_message(message_id)
         if message is None:
             return {"handled": True, "status": "skipped", "reason": "no message"}
-        stale = self._stale_reason(message, conversation, revision)
+        local_enabled = (
+            self.local_interpreter is not None
+            and getattr(self.local_interpreter, "enabled", False)
+        )
+        stale = self._stale_reason(
+            message, conversation, revision, local=local_enabled
+        )
         if stale:
             self._discard(message, stale)
             return {"handled": True, "status": "stale", "reason": stale}
+        if local_enabled:
+            return self._interpret_local(conversation_id, message_id, request_id)
         if self.supervisor is None or self.applier is None:
             return self._blocked(
                 message,
@@ -411,6 +538,139 @@ class ConversationManager:
             "mission_id": applied.mission_id,
             "reply_message": assistant.message_id,
             "needs_clarification": applied.message_state == "needs_clarification",
+        }
+
+    def _interpret_local(
+        self, conversation_id: str, message_id: str, request_id: str
+    ) -> dict[str, Any]:
+        message = self.store.require_message(message_id)
+        try:
+            outcome = self.local_interpreter.interpret(
+                conversation_id,
+                message_id,
+                message.content,
+                request_id=request_id,
+            )
+        except Exception as exc:  # noqa: BLE001 - a job never kills the lane
+            logger.exception("local interpretation failed")
+            return self._fail(message, f"Local interpretation failed: {exc}")
+        if outcome.outcome == "clarification_required":
+            self.store.set_message_state(
+                message_id, MessageState.NEEDS_CLARIFICATION
+            )
+            assistant = self._reply(conversation_id, outcome.reply)
+            self.store.set_message_state(message_id, MessageState.COMPLETED)
+            self.store.append_audit(
+                "message_interpreted",
+                actor=f"model:{outcome.model or outcome.provider}",
+                subject_type="message",
+                subject_id=message_id,
+                conversation_id=conversation_id,
+                message="clarification_required",
+                data={
+                    "outcome": outcome.outcome,
+                    "provider": outcome.provider,
+                    "model": outcome.model,
+                    "elapsed": outcome.elapsed,
+                },
+            )
+            return {
+                "handled": True,
+                "status": "clarification_required",
+                "outcome": outcome.outcome,
+                "needs_clarification": True,
+                "reply_message": assistant.message_id,
+                "reply": outcome.reply,
+                "provider": outcome.provider,
+                "model": outcome.model,
+            }
+        if outcome.is_failure:
+            error_text = outcome.error or outcome.reply
+            self.store.set_message_state(
+                message_id,
+                MessageState.FAILED,
+                error=f"{outcome.outcome}: {error_text}"[:2000],
+            )
+            assistant = self._reply(conversation_id, outcome.reply)
+            self.store.append_audit(
+                "interpretation_failed",
+                actor="openultron",
+                subject_type="message",
+                subject_id=message_id,
+                conversation_id=conversation_id,
+                message=outcome.reply[:2000],
+                data={
+                    "outcome": outcome.outcome,
+                    "provider": outcome.provider,
+                    "model": outcome.model,
+                    "error": outcome.error[:2000],
+                },
+            )
+            return {
+                "handled": True,
+                "status": "failed",
+                "outcome": outcome.outcome,
+                "reason": outcome.reply,
+                "reply_message": assistant.message_id,
+            }
+        task_ids = list(outcome.task_ids)
+        mission_ids = list(outcome.mission_ids)
+        self.store.set_message_state(message_id, MessageState.INTERPRETED)
+        self.store.set_message_state(
+            message_id,
+            MessageState.VALIDATED,
+            task_ids=task_ids or None,
+            mission_ids=mission_ids or None,
+        )
+        assistant = self._reply(
+            conversation_id,
+            outcome.reply,
+            task_ids=task_ids,
+            mission_ids=mission_ids,
+        )
+        self.store.set_message_state(
+            message_id,
+            MessageState.APPLIED,
+            task_ids=task_ids or None,
+            mission_ids=mission_ids or None,
+        )
+        self.store.set_message_state(
+            message_id,
+            MessageState.COMPLETED,
+            task_ids=task_ids or None,
+            mission_ids=mission_ids or None,
+        )
+        self._update_summary(conversation_id, assistant.content)
+        self.store.append_audit(
+            "message_interpreted",
+            actor=f"model:{outcome.model or outcome.provider}",
+            subject_type="message",
+            subject_id=message_id,
+            conversation_id=conversation_id,
+            message=outcome.intent or outcome.outcome,
+            data={
+                "outcome": outcome.outcome,
+                "provider": outcome.provider,
+                "model": outcome.model,
+                "elapsed": outcome.elapsed,
+                "operations": list(outcome.operations),
+            },
+        )
+        return {
+            "handled": True,
+            "status": outcome.outcome,
+            "outcome": outcome.outcome,
+            "operation": outcome.intent,
+            "operations": list(outcome.operations),
+            "task_id": task_ids[0] if task_ids else "",
+            "mission_id": mission_ids[0] if mission_ids else "",
+            "task_ids": task_ids,
+            "mission_ids": mission_ids,
+            "reply_message": assistant.message_id,
+            "provider": outcome.provider,
+            "model": outcome.model,
+            "elapsed": outcome.elapsed,
+            "time_to_first_token": outcome.time_to_first_token,
         }
 
     def _update_summary(self, conversation_id: str, reply: str) -> None:

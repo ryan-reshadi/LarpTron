@@ -116,8 +116,11 @@ before anything is applied.
 **Rotation.** A role session takes the first eligible free model that meets its
 capability needs (tools for the implementer, 8k context for implementer and
 reviewer). If that model fails at runtime, the session runner rotates to the
-next eligible free model once, audits `model_rotated`, and puts the failed model
-into a backoff window. Rotation never crosses into a paid or local model.
+next eligible free model, audits `model_rotated`, and puts the failed model into
+a backoff window: a provider `retryAfterMs` value when present (clamped to 24
+hours), otherwise 60 seconds. Each attempt closes its runtime when done, and a
+cancelled turn is recorded as cancelled without rotating or marking the model
+unavailable. Rotation never crosses into a paid or local model.
 
 The decision for every model is visible in `GET /api/missions/providers` and
 `ultron mission status`.
@@ -172,8 +175,9 @@ Environment variables (see `configs/ultron/examples/orchestrator.env.example`):
 | Variable | Default | Meaning |
 |---|---|---|
 | `ULTRON_ORCHESTRATOR_RUNTIME` | `none` | `none`, `opencode`, or `fake` (explicit test runtime) |
-| `ULTRON_OPENCODE_URL` | `http://127.0.0.1:4096` | OpenCode server address |
-| `ULTRON_OPENCODE_START_SERVER` | `0` | Start `opencode serve` inside each workspace |
+| `ULTRON_OPENCODE_URL` | empty (auto-discover) | OpenCode 2.x v2 service URL; empty asks the OpenCode CLI for the running service |
+| `ULTRON_OPENCODE_START_SERVER` | `0` | Start a private `opencode serve` inside each workspace; the launcher turns this on only when no shared service is running |
+| `ULTRON_OPENCODE_COMMAND` | `opencode` | CLI name or path; the OpenCode Desktop bundled `opencode-cli` is found as a fallback |
 | `ULTRON_PROJECT_ROOT` | cwd | Projects must live under this directory |
 | `ULTRON_PROJECT_CHECKS` | empty | Semicolon-separated check commands (fallback: `~/.openjarvis/orchestrator-checks.json`) |
 | `ULTRON_CHECK_TIMEOUT` | `900` | Seconds a single check may run before its process tree is stopped |
@@ -186,11 +190,58 @@ Environment variables (see `configs/ultron/examples/orchestrator.env.example`):
 | `ULTRON_SESSION_TIMEOUT` | `900` | Seconds per model session |
 | `ULTRON_PAID_INFERENCE_AUTHORIZED` | `0` | Explicit paid-inference switch |
 | `ULTRON_PAID_INFERENCE_PROVIDERS` | empty | Providers the switch covers |
+| `ULTRON_LOCAL_PROVIDER` | `magnitude` (from env) | `magnitude` or `none`; programmatic config defaults to `none` |
+| `ULTRON_MAGNITUDE_BASE_URL` | `http://127.0.0.1:10100/inference/v1` | Loopback Magnitude OpenAI-compatible API |
+| `ULTRON_LOCAL_MODEL_ID` | Nemotron 3.5 Bolt E4B Q4_K_M GGUF | Exact model id from Magnitude `/models` |
+| `ULTRON_LOCAL_PROMPT_PATH` | empty | Alternate prompt template; empty uses the packaged template |
+
+Text interpretation runs through the local model layer when a local provider
+is configured; the prompt template is stored at
+`src/ultron/orchestrator/prompts/LOCAL_INTERPRETATION_PROMPT.md`. See
+`docs/architecture/local-interpretation.md` and
+`configs/ultron/examples/local-interpretation.env.example`.
+
+The OpenCode service uses HTTP Basic auth (user `opencode`). The password
+comes from `OPENCODE_PASSWORD`, `OPENCODE_SERVER_PASSWORD`, or
+`~/.config/opencode/service.json` in that order; the URL comes from
+`ULTRON_OPENCODE_URL` or from `opencode-cli service status`.
 
 Models live in `~/.openjarvis/orchestrator-models.json`; example in
 `configs/ultron/examples/orchestrator-models.example.json`. A candidate model
 is only used after its cost decision and capability check pass (tools on,
-context large enough for the prompt).
+context large enough for the prompt). The example registry lists ten free
+hosted OpenCode models. A failed model is marked unavailable and the session
+rotates to the next eligible one, so a free usage limit on one model does not
+block a mission while another free model has quota.
+
+## Cold start
+
+`Start Ultron.cmd` runs `.venv\Scripts\pythonw.exe -m ultron.launcher --open`.
+The launcher loads `~/.openjarvis/orchestrator.env` as defaults and then:
+
+1. finds the running OpenCode 2.x service with the OpenCode CLI (starting its
+   background service when needed);
+2. starts the Ultron API on `127.0.0.1:8000` with
+   `ULTRON_ORCHESTRATOR_RUNTIME=opencode`, or reuses a running API that already
+   has the OpenCode runtime and models (an idle API with another runtime is
+   restarted; a busy one is left alone);
+3. starts the HUD on `http://localhost:5173/` and opens
+   `http://localhost:5173/ultron` unless `ULTRON_NO_BROWSER=1`.
+
+Running services are reused. `~/.openjarvis/start.log` records each step;
+`~/.openjarvis/server.log` and `~/.openjarvis/hud.log` hold the child output. If
+no OpenCode service is running and its CLI cannot start one, the launcher sets
+`ULTRON_OPENCODE_START_SERVER=1` so the API starts a private `opencode serve`
+for each workspace. On a first start the launcher creates
+`~/.openjarvis/orchestrator-models.json` from the example registry.
+
+A full cold start was verified from `Start Ultron.cmd` with the OpenCode
+Desktop app closed, its background service stopped (`service status` reported
+`stopped`), and the API and HUD stopped. The launcher started the OpenCode
+background service with the bundled CLI, `GET /api/info` returned 200 with
+version 2.5.1, the API came up with `runtime=opencode` and ten free models, and
+the HUD served `/ultron` with 200. Browser opening was skipped with
+`ULTRON_NO_BROWSER=1`.
 
 ## HTTP API
 
@@ -204,12 +255,16 @@ context large enough for the prompt).
 | GET | `/api/missions/{id}` | Mission, tasks, changes, sessions, audit |
 | POST | `/api/missions/{id}/approve\|reject\|pause\|resume\|cancel` | Controls |
 | GET | `/api/missions/audit` | Audit log |
+| GET | `/api/missions/local-model` | Local provider/model/prompt status (`?probe=1` checks Magnitude) |
 | POST | `/api/conversations` | Start a conversation |
 | POST | `/api/conversations/{id}/messages` | Typed message |
 | POST | `/api/conversations/{id}/speech` | Transcript from speech |
 | POST | `/api/conversations/{id}/audio` | Local audio bytes (wav) to transcribe |
 | POST | `/api/conversations/{id}/speak` | Local TTS for a reply |
-| GET | `/api/conversations/{id}/messages` | Message history |
+| GET | `/api/conversations/{id}/messages` | Message history (includes completion notices) |
+| GET | `/api/notifications` | Durable completion notices (`conversation_id`, `unread_only`, `limit`) |
+| GET | `/api/conversations/{id}/notifications` | Conversation notices and unread count |
+| POST | `/api/conversations/{id}/notifications/{notification_id}/read` | Mark one notice read |
 | GET | `/ui` | Local mission page (list, detail, controls, create form) |
 
 Writes return 202/201 with the queued message or the mission; the model runs on
@@ -232,15 +287,29 @@ ultron mission say <conversation-id> "add a greeting file"
 ## How the adapter is verified
 
 `tests/orchestrator/stub_opencode.py` is a local HTTP server that speaks the
-documented routes (`/global/health`, `POST /session`,
-`POST /session/{id}/message`, `POST /session/{id}/abort`). The tests script it
+OpenCode 2.x v2 routes used by the adapter (`GET /api/info`,
+`POST /api/session`, `POST /api/session/{id}/prompt`,
+`POST /api/experimental/session/{id}/wait`, `GET /api/session/{id}/message`
+with cursor pagination, `POST /api/session/{id}/interrupt` and
+`DELETE /api/session/{id}`). It enforces HTTP Basic auth. The tests script it
 per role and run the **real** `OpenCodeRuntime` against it over TCP. The stub
 binds an ephemeral port (`127.0.0.1:0`), so repeated runs and parallel runs
 cannot collide; a test checks two stubs get different ports. That path covers a
 mission reaching `accepted` with the file on the canonical branch, the `say`
 conversation path, a forced conflict that is revised and accepted on the second
 attempt, the refusal of an identical patch, and the error cases (HTTP 500,
-missing reply). It has run three times back to back with the same result.
+missing reply). `tests/orchestrator/test_opencode_v2_runtime.py` covers auth,
+the session payload, transcript parsing, pagination, failed turns, cancellation
+and service discovery with HTTPX's mock transport.
+
+Against the real OpenCode Desktop 2.5.1 service, the adapter was run live on
+this PC with Basic auth and a free model. A scratch Git repository mission
+reached `accepted`: the implementer wrote the file in its worktree, CIM ran the
+project check on the staging tree, fast-forwarded the canonical branch, and the
+reviewer passed the integrated diff. The live run exposed and fixed three
+issues that the stub could not: model rotation for the reviewer, a one-turn
+reviewer prompt that does not call tools, and test caches (`.pyc`,
+`.pytest_cache`) leaking into workspace diffs and CIM commits. See D-022.
 
 ## Local web page
 
@@ -254,10 +323,16 @@ the requirements for reaching it from a phone without exposing the machine.
 
 ## Limits, stated plainly
 
-* A real `opencode serve` with a hosted free model has **not** been run on this
-  machine. The adapter and the whole mission path around it are proven against
-  the stub; the vendor server and its model remain the unverified part. Without
-  an eligible model, reasoning is **blocked**, by design.
+* The OpenCode 2.5.1 adapter was run live on this machine against the running
+  OpenCode Desktop service with Basic auth and a free hosted model. A scratch
+  Git repository mission reached `accepted` (implementer → CIM check →
+  fast-forward integration → reviewer → 6/6 acceptance checks).
+* OpenCode's free hosted models enforce per-model usage limits (HTTP 429 with a
+  reset roughly an hour away). A failed turn marks the model unavailable for
+  the provider's `retryAfterMs` (clamped to 24 hours) and the session rotates
+  across all eligible free models; when every model is limited the mission
+  enters `blocked_provider_unavailable` and retries with backoff. Without any
+  eligible model, reasoning stays **blocked**, by design.
 * **The implementer is not OS-sandboxed.** It runs in an OpenCode session inside
   its worktree, and OpenCode executes the model's own tool calls with the
   user's account. OpenUltron confines what a mission may touch and what may

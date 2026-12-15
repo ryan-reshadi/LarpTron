@@ -2,27 +2,37 @@
 
 OpenUltron owns sessions, policy and state. A runtime only executes a role
 prompt and returns text, tool events and an external session id. The OpenCode
-adapter talks to the documented HTTP API of ``opencode serve`` (``/session``,
-``/session/:id/message``, ``/session/:id/abort``); it never drives a terminal
-with keystrokes.
+adapter talks to the v2 HTTP API of OpenCode 2.x (``GET /api/info``,
+``POST /api/session``, ``POST /api/session/:id/prompt``,
+``POST /api/experimental/session/:id/wait``,
+``GET /api/session/:id/message``, ``POST /api/session/:id/interrupt``); it
+never drives a terminal with keystrokes.
 
-The adapter is verified against the OpenAPI document the server publishes at
-``/doc``. No method is invented: if the server answers an unknown route, the
-adapter reports the status and body instead of guessing.
+The adapter follows the OpenAPI document the server publishes at
+``/openapi.json``. No method is invented: if the server answers an unknown
+route, the adapter reports the status and body instead of guessing. When no
+URL is configured, the adapter asks the OpenCode CLI (``service status``) for
+the running service and reads the Basic-auth password from the environment or
+OpenCode's ``service.json``.
 """
 
 from __future__ import annotations
 
 import base64
+import json
 import logging
 import os
+import re
+import secrets
 import shutil
 import socket
 import subprocess
+import tempfile
 import threading
 import time
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Callable, Mapping, Sequence
 
 import httpx
@@ -40,6 +50,10 @@ class RuntimeError_(OrchestratorError):
 
 class RuntimeUnavailable(RuntimeError_):
     """The runtime is not installed, not reachable or not healthy."""
+
+    def __init__(self, message: str = "", *, retry_after_seconds: float = 0.0) -> None:
+        super().__init__(message)
+        self.retry_after_seconds = max(0.0, float(retry_after_seconds or 0.0))
 
 
 class Cancelled(RuntimeError_):
@@ -113,6 +127,7 @@ class RuntimeResult:
     tool_calls: list[dict[str, Any]] = field(default_factory=list)
     error: str = ""
     usage: dict[str, Any] = field(default_factory=dict)
+    retry_after_seconds: float = 0.0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -123,6 +138,7 @@ class RuntimeResult:
             "tool_calls": [dict(item) for item in self.tool_calls],
             "error": self.error,
             "usage": dict(self.usage),
+            "retry_after_seconds": self.retry_after_seconds,
         }
 
 
@@ -251,8 +267,146 @@ def _free_port() -> int:
         return int(sock.getsockname()[1])
 
 
+def opencode_service_file() -> Path:
+    """The OpenCode Desktop service file that holds the Basic-auth password."""
+    raw = os.environ.get("OPENCODE_SERVICE_FILE", "").strip()
+    if raw:
+        return Path(raw).expanduser()
+    return Path.home() / ".config" / "opencode" / "service.json"
+
+
+def read_opencode_service_password() -> str:
+    path = opencode_service_file()
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return ""
+    if isinstance(data, Mapping):
+        value = data.get("password")
+        if isinstance(value, str):
+            return value.strip()
+    return ""
+
+
+def resolve_opencode_password(explicit: str = "") -> str:
+    """Password for the OpenCode v2 service.
+
+    Order: explicit value, OPENCODE_PASSWORD, OPENCODE_SERVER_PASSWORD, then
+    the password OpenCode Desktop writes to ``~/.config/opencode/service.json``.
+    """
+    for candidate in (
+        explicit,
+        os.environ.get("OPENCODE_PASSWORD", ""),
+        os.environ.get("OPENCODE_SERVER_PASSWORD", ""),
+    ):
+        if candidate:
+            return candidate
+    return read_opencode_service_password()
+
+
+def _bundled_opencode_cli() -> str | None:
+    """The CLI shipped inside OpenCode Desktop, when it is installed."""
+    names = (
+        ("opencode-cli.exe", "opencode.exe")
+        if os.name == "nt"
+        else ("opencode-cli", "opencode")
+    )
+    appdata = os.environ.get("APPDATA", "")
+    if appdata:
+        root = Path(appdata) / "ai.opencode.desktop" / "cli"
+        if root.is_dir():
+            try:
+                folders = sorted(
+                    (item for item in root.iterdir() if item.is_dir()),
+                    key=lambda item: item.stat().st_mtime,
+                    reverse=True,
+                )
+            except OSError:
+                folders = []
+            for folder in folders:
+                for name in names:
+                    candidate = folder / name
+                    if candidate.is_file():
+                        return str(candidate)
+    local = os.environ.get("LOCALAPPDATA", "")
+    if local:
+        resources = Path(local) / "Programs" / "ai.opencode.desktop" / "resources"
+        for name in names:
+            candidate = resources / name
+            if candidate.is_file():
+                return str(candidate)
+    return None
+
+
+def find_opencode_cli(command: str = "") -> str | None:
+    """Locate the opencode CLI: PATH, an explicit path, or OpenCode Desktop."""
+    name = (command or "opencode").strip() or "opencode"
+    found = shutil.which(name)
+    if found:
+        return found
+    candidate = Path(name).expanduser()
+    if candidate.is_file():
+        return str(candidate)
+    if name in {"opencode", "opencode-cli", "opencode.exe", "opencode-cli.exe"}:
+        return _bundled_opencode_cli()
+    return None
+
+
+_URL_RE = re.compile(r"https?://[^\s'\"<>]+")
+_ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
+
+
+def discover_opencode_service(command: str = "") -> tuple[str, str]:
+    """Find the running OpenCode service URL and password.
+
+    Asks the OpenCode CLI (``service status``) for the URL the background
+    service listens on. OpenCode Desktop picks a random loopback port on each
+    start, so discovery is preferred over a fixed URL. Returns
+    ``("", password)`` when no CLI or no running service is found.
+    """
+    password = resolve_opencode_password()
+    cli = find_opencode_cli(command)
+    if not cli:
+        return "", password
+    try:
+        completed = subprocess.run(  # noqa: S603 - fixed argv, no shell
+            [cli, "service", "status"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except (OSError, subprocess.SubprocessError):
+        return "", password
+    output = _ANSI_RE.sub(
+        "", f"{completed.stdout or ''}\n{completed.stderr or ''}"
+    )
+    match = _URL_RE.search(output)
+    if not match:
+        return "", password
+    return match.group(0).rstrip("/.,;)"), password
+
+
+def _basic_auth_headers(password: str, username: str = "opencode") -> dict[str, str]:
+    headers = {"Accept": "application/json"}
+    if password:
+        token = base64.b64encode(
+            f"{username}:{password}".encode("utf-8")
+        ).decode("ascii")
+        headers["Authorization"] = f"Basic {token}"
+    return headers
+
+
+def _log_tail(path: Path, limit: int = 2000) -> str:
+    try:
+        return path.read_text(encoding="utf-8", errors="replace")[-limit:].strip()
+    except OSError:
+        return ""
+
+
 class OpenCodeServer:
-    """A local ``opencode serve`` process, started for one workspace."""
+    """A private ``opencode serve`` (v2) process, started for one workspace."""
 
     def __init__(
         self,
@@ -264,27 +418,36 @@ class OpenCodeServer:
     ) -> None:
         self.command = command
         self.workspace = workspace
-        self.password = password
+        self.password = password or secrets.token_urlsafe(32)
         self.start_timeout = start_timeout
         self.port = 0
         self.process: subprocess.Popen[bytes] | None = None
         self.base_url = ""
+        self._log_path: Path | None = None
+        self._log_file: Any = None
 
     def start(self) -> str:
         if self.process is not None:
             return self.base_url
-        executable = shutil.which(self.command)
+        executable = find_opencode_cli(self.command)
         if not executable:
             raise RuntimeUnavailable(
-                f"the {self.command!r} command was not found on PATH; install "
-                "OpenCode (npm install -g opencode-ai) or set "
-                "ULTRON_OPENCODE_COMMAND"
+                f"the {self.command!r} command was not found; install OpenCode "
+                "Desktop/CLI or set ULTRON_OPENCODE_COMMAND"
             )
         self.port = _free_port()
         env = dict(os.environ)
-        if self.password:
-            env["OPENCODE_SERVER_PASSWORD"] = self.password
-            env.setdefault("OPENCODE_SERVER_USERNAME", "opencode")
+        env["OPENCODE_PASSWORD"] = self.password
+        env["OPENCODE_SERVER_PASSWORD"] = self.password
+        self._log_path = Path(tempfile.gettempdir()) / (
+            f"openultron-opencode-{self.port}.log"
+        )
+        try:
+            self._log_file = open(self._log_path, "wb")
+            stdout: Any = self._log_file
+        except OSError:
+            self._log_path = None
+            stdout = subprocess.DEVNULL
         try:
             self.process = subprocess.Popen(  # noqa: S603 - fixed argv, no shell
                 [
@@ -297,24 +460,29 @@ class OpenCodeServer:
                 ],
                 cwd=self.workspace or None,
                 env=env,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
+                stdout=stdout,
+                stderr=subprocess.STDOUT,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             )
         except OSError as exc:
+            self._close_log()
             raise RuntimeUnavailable(f"could not start opencode serve: {exc}") from exc
         self.base_url = f"http://127.0.0.1:{self.port}"
+        headers = _basic_auth_headers(self.password)
         deadline = time.monotonic() + self.start_timeout
         while time.monotonic() < deadline:
             if self.process.poll() is not None:
-                stderr = b""
-                if self.process.stderr is not None:
-                    stderr = self.process.stderr.read()[:2000]
+                tail = _log_tail(self._log_path) if self._log_path else ""
+                self.stop()
                 raise RuntimeUnavailable(
-                    "opencode serve exited during start-up: "
-                    + stderr.decode("utf-8", "replace")
+                    "opencode serve exited during start-up: " + tail
                 )
             try:
-                response = httpx.get(f"{self.base_url}/global/health", timeout=2.0)
+                response = httpx.get(
+                    f"{self.base_url}/api/info",
+                    headers=headers,
+                    timeout=2.0,
+                )
                 if response.status_code == 200:
                     return self.base_url
             except httpx.HTTPError:
@@ -326,16 +494,30 @@ class OpenCodeServer:
             f"{self.start_timeout:.0f} s"
         )
 
+    def _close_log(self) -> None:
+        handle, self._log_file = self._log_file, None
+        if handle is not None:
+            try:
+                handle.close()
+            except OSError:
+                pass
+
     def stop(self) -> None:
         process, self.process = self.process, None
-        if process is None or process.poll() is not None:
-            return
-        process.terminate()
-        try:
-            process.wait(timeout=10)
-        except subprocess.TimeoutExpired:
-            process.kill()
-            process.wait(timeout=5)
+        if process is not None and process.poll() is None:
+            process.terminate()
+            try:
+                process.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait(timeout=5)
+        self._close_log()
+        if self._log_path is not None:
+            try:
+                self._log_path.unlink()
+            except OSError:
+                pass
+            self._log_path = None
 
     def __enter__(self) -> "OpenCodeServer":
         self.start()
@@ -345,14 +527,116 @@ class OpenCodeServer:
         self.stop()
 
 
+def _tool_calls_of(parts: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    calls: list[dict[str, Any]] = []
+    for part in parts:
+        if not isinstance(part, Mapping) or part.get("type") != "tool":
+            continue
+        state = part.get("state") if isinstance(part.get("state"), Mapping) else {}
+        calls.append(
+            {
+                "tool": str(part.get("name") or part.get("tool") or "unknown"),
+                "status": str(state.get("status") or part.get("status") or ""),
+                "call_id": str(part.get("id") or part.get("callID") or ""),
+            }
+        )
+    return calls
+
+
+def _retry_after_seconds(error: Any) -> float:
+    """Provider reset delay in seconds from an OpenCode error payload."""
+    if not isinstance(error, Mapping):
+        return 0.0
+    raw = error.get("retryAfterMs", error.get("retry_after_ms"))
+    try:
+        milliseconds = float(raw or 0.0)
+    except (TypeError, ValueError):
+        return 0.0
+    return max(0.0, milliseconds / 1000.0) if milliseconds > 0 else 0.0
+
+
+def _parse_transcript(
+    messages: Sequence[Mapping[str, Any]],
+) -> tuple[str, list[dict[str, Any]], dict[str, Any]]:
+    """Read one finished OpenCode v2 turn from the transcript.
+
+    Returns ``(text, tool_calls, usage)``. Raises ``RuntimeUnavailable`` when
+    the turn is incomplete, failed or malformed, so a partial reply is never
+    reported as success.
+    """
+    terminal: Mapping[str, Any] | None = None
+    final: Mapping[str, Any] | None = None
+    turn_parts: list[Mapping[str, Any]] = []
+    for message in messages:
+        if not isinstance(message, Mapping):
+            raise RuntimeUnavailable("opencode returned an invalid transcript entry")
+        kind = message.get("type")
+        if kind == "idle":
+            terminal = message
+            continue
+        if kind != "assistant":
+            continue
+        terminal = None
+        final = message
+        content = message.get("content")
+        if not isinstance(content, list):
+            raise RuntimeUnavailable("opencode returned invalid assistant content")
+        turn_parts.extend(item for item in content if isinstance(item, Mapping))
+    if terminal is None:
+        raise RuntimeUnavailable("opencode returned an incomplete turn transcript")
+    if terminal.get("outcome") != "succeeded" or terminal.get("error"):
+        error = terminal.get("error")
+        if isinstance(error, Mapping):
+            detail = str(error.get("message") or "Turn failed")
+        elif error:
+            detail = str(error)
+        else:
+            detail = f"Turn {terminal.get('outcome') or 'did not complete'}"
+        raise RuntimeUnavailable(
+            f"opencode failed: {detail}",
+            retry_after_seconds=_retry_after_seconds(error),
+        )
+    if final is None:
+        raise RuntimeUnavailable("opencode completed without an assistant reply")
+    if final.get("error") or final.get("finish") in ("error", "content-filter"):
+        error = final.get("error")
+        detail = (
+            str(error.get("message") or "Assistant generation failed")
+            if isinstance(error, Mapping)
+            else str(error or "Assistant generation failed")
+        )
+        raise RuntimeUnavailable(
+            f"opencode assistant failed: {detail}",
+            retry_after_seconds=_retry_after_seconds(error),
+        )
+    if final.get("finish") not in ("stop", "length", "tool-calls"):
+        raise RuntimeUnavailable("opencode returned an unfinished assistant reply")
+    content = final.get("content")
+    text = "".join(
+        str(part.get("text") or "")
+        for part in (content if isinstance(content, list) else [])
+        if isinstance(part, Mapping) and part.get("type") == "text"
+    ).strip()
+    if not text:
+        raise RuntimeUnavailable("opencode completed without assistant text")
+    tokens = final.get("tokens") or final.get("usage")
+    usage = dict(tokens) if isinstance(tokens, Mapping) else {}
+    return text, _tool_calls_of(turn_parts), usage
+
+
+def agent_for_role(role: str) -> str:
+    """OpenCode agent id for an OpenUltron role."""
+    return "build" if role == "implementer" else "plan"
+
+
 class OpenCodeRuntime(AgentRuntime):
-    """OpenCode HTTP adapter. One instance serves one workspace."""
+    """OpenCode v2 HTTP adapter. One instance serves one workspace."""
 
     name = "opencode"
 
     def __init__(
         self,
-        base_url: str,
+        base_url: str = "",
         *,
         password: str = "",
         username: str = "opencode",
@@ -376,18 +660,14 @@ class OpenCodeRuntime(AgentRuntime):
 
     # -- transport ------------------------------------------------------
     def _headers(self) -> dict[str, str]:
-        headers = {"Accept": "application/json"}
-        if self.password:
-            token = base64.b64encode(
-                f"{self.username}:{self.password}".encode("utf-8")
-            ).decode("ascii")
-            headers["Authorization"] = f"Basic {token}"
-        return headers
+        return _basic_auth_headers(self.password, self.username)
 
     def _http(self) -> httpx.Client:
         with self._lock:
             if self._client is None:
                 if self.start_server and not self.base_url:
+                    if not self.password:
+                        self.password = secrets.token_urlsafe(32)
                     server = OpenCodeServer(
                         command=self.command,
                         workspace=self.workspace,
@@ -395,6 +675,17 @@ class OpenCodeRuntime(AgentRuntime):
                     )
                     self.base_url = server.start()
                     self._server = server
+                elif not self.base_url:
+                    url, discovered_password = discover_opencode_service(self.command)
+                    if not url:
+                        raise RuntimeUnavailable(
+                            "no running OpenCode service was found; start "
+                            "OpenCode Desktop, set ULTRON_OPENCODE_URL, or set "
+                            "ULTRON_OPENCODE_START_SERVER=1"
+                        )
+                    self.base_url = url
+                    if not self.password:
+                        self.password = discovered_password
                 self._client = httpx.Client(
                     base_url=self.base_url,
                     headers=self._headers(),
@@ -409,15 +700,33 @@ class OpenCodeRuntime(AgentRuntime):
 
     # -- API ------------------------------------------------------------
     def health(self) -> dict[str, Any]:
-        response = self._http().get("/global/health")
+        try:
+            response = self._http().get("/api/info")
+        except httpx.HTTPError as exc:
+            raise RuntimeUnavailable(
+                f"opencode is not reachable at {self.base_url}: {exc}"
+            ) from exc
+        if response.status_code == 401:
+            raise RuntimeUnavailable(
+                "opencode rejected the service password (401 Unauthorized)"
+            )
         if response.status_code != 200:
             raise RuntimeUnavailable(
                 f"opencode health check returned {response.status_code}"
             )
-        data = response.json()
-        if not isinstance(data, Mapping) or not data.get("healthy"):
-            raise RuntimeUnavailable("opencode reported that it is not healthy")
-        return dict(data)
+        try:
+            data = response.json()
+        except ValueError as exc:
+            raise RuntimeUnavailable(
+                "opencode returned a non-JSON health response"
+            ) from exc
+        if not isinstance(data, Mapping):
+            raise RuntimeUnavailable("opencode returned an unexpected health response")
+        return {
+            "healthy": True,
+            "version": str(data.get("version") or ""),
+            "url": self.base_url,
+        }
 
     def available(self) -> bool:
         try:
@@ -428,43 +737,136 @@ class OpenCodeRuntime(AgentRuntime):
 
     def start_session(self, request: RuntimeRequest) -> str:
         payload: dict[str, Any] = {
-            "title": f"OpenUltron {request.role} {request.mission_id}".strip()
+            "title": f"OpenUltron {request.role} {request.mission_id}".strip(),
+            "agent": agent_for_role(request.role),
         }
-        response = self._http().post("/session", json=payload)
+        if request.provider and request.model:
+            payload["model"] = {
+                "providerID": request.provider,
+                "id": request.model,
+            }
+        workspace = request.workspace or self.workspace
+        if workspace:
+            payload["location"] = {
+                "directory": str(Path(workspace).expanduser().resolve())
+            }
+        try:
+            response = self._http().post("/api/session", json=payload)
+        except httpx.HTTPError as exc:
+            raise RuntimeUnavailable(
+                f"opencode is not reachable at {self.base_url}: {exc}"
+            ) from exc
         if response.status_code >= 400:
             raise RuntimeUnavailable(
                 f"opencode could not create a session ({response.status_code}): "
                 f"{response.text[:400]}"
             )
-        data = response.json()
-        session_id = str((data or {}).get("id") or "")
+        try:
+            data = response.json()
+        except ValueError as exc:
+            raise RuntimeUnavailable(
+                "opencode returned a non-JSON session response"
+            ) from exc
+        session_id = ""
+        if isinstance(data, Mapping):
+            inner = data.get("data")
+            if isinstance(inner, Mapping):
+                session_id = str(inner.get("id") or "")
+            if not session_id:
+                session_id = str(data.get("id") or "")
         if not session_id:
             raise RuntimeUnavailable("opencode returned a session without an id")
         return session_id
 
-    def _parts_of(self, payload: Mapping[str, Any]) -> tuple[str, list[dict[str, Any]]]:
-        text_chunks: list[str] = []
-        tool_calls: list[dict[str, Any]] = []
-        raw_parts = payload.get("parts")
-        if not isinstance(raw_parts, list):
-            raw_parts = []
-        for part in raw_parts:
-            if not isinstance(part, Mapping):
-                continue
-            kind = part.get("type")
-            if kind == "text":
-                text_chunks.append(str(part.get("text") or ""))
-            elif kind == "tool":
-                tool_calls.append(
-                    {
-                        "tool": part.get("tool"),
-                        "status": part.get("state", {}).get("status")
-                        if isinstance(part.get("state"), Mapping)
-                        else None,
-                        "call_id": part.get("callID"),
-                    }
+    def _fetch_messages(self, session_id: str) -> list[dict[str, Any]]:
+        client = self._http()
+        messages: list[dict[str, Any]] = []
+        params: dict[str, Any] = {"order": "asc", "limit": 200}
+        seen_cursors: set[str] = set()
+        while True:
+            try:
+                response = client.get(
+                    f"/api/session/{session_id}/message", params=params
                 )
-        return "".join(text_chunks).strip(), tool_calls
+            except httpx.HTTPError as exc:
+                raise RuntimeUnavailable(
+                    f"opencode is not reachable at {self.base_url}: {exc}"
+                ) from exc
+            if response.status_code >= 400:
+                raise RuntimeUnavailable(
+                    f"opencode returned {response.status_code} for the transcript: "
+                    f"{response.text[:300]}"
+                )
+            try:
+                body = response.json()
+            except ValueError as exc:
+                raise RuntimeUnavailable(
+                    "opencode returned a non-JSON transcript"
+                ) from exc
+            page = body.get("data") if isinstance(body, Mapping) else None
+            if not isinstance(page, list) or any(
+                not isinstance(item, Mapping) for item in page
+            ):
+                raise RuntimeUnavailable("opencode returned an invalid transcript")
+            messages.extend(dict(item) for item in page)
+            if not page:
+                return messages
+            cursor = body.get("cursor") if isinstance(body, Mapping) else None
+            if not isinstance(cursor, Mapping):
+                return messages
+            next_cursor = cursor.get("next")
+            if next_cursor is None:
+                return messages
+            if not isinstance(next_cursor, str) or not next_cursor:
+                raise RuntimeUnavailable(
+                    "opencode returned an invalid transcript cursor"
+                )
+            if next_cursor in seen_cursors:
+                raise RuntimeUnavailable("opencode repeated a transcript cursor")
+            seen_cursors.add(next_cursor)
+            params = {"cursor": next_cursor, "limit": 200}
+
+    def _wait_for_turn(
+        self, session_id: str, token: CancellationToken | None
+    ) -> str:
+        """Wait for the turn to finish; poll the token so cancel works."""
+        client = self._http()
+        outcome: dict[str, Any] = {}
+
+        def wait_call() -> None:
+            try:
+                response = client.post(
+                    f"/api/experimental/session/{session_id}/wait"
+                )
+                outcome["status"] = response.status_code
+                outcome["body"] = response.text[:400]
+            except httpx.TimeoutException as exc:
+                outcome["timeout"] = True
+                outcome["error"] = str(exc)
+            except httpx.HTTPError as exc:
+                outcome["error"] = (
+                    f"opencode is not reachable at {self.base_url}: {exc}"
+                )
+            except Exception as exc:  # noqa: BLE001 - reported as a failed turn
+                outcome["error"] = str(exc)
+
+        worker = threading.Thread(target=wait_call, daemon=True)
+        worker.start()
+        while worker.is_alive():
+            if token is not None and token.cancelled:
+                self.cancel(session_id)
+                worker.join(timeout=1.0)
+                return "cancelled"
+            worker.join(timeout=0.1)
+        if outcome.get("timeout"):
+            self.cancel(session_id)
+            return f"opencode did not answer within {self.timeout:.0f} s"
+        if outcome.get("error"):
+            return str(outcome["error"])
+        status = int(outcome.get("status") or 0)
+        if status >= 400 or status == 0:
+            return f"opencode wait returned {status}: {outcome.get('body', '')}"
+        return ""
 
     def run(
         self,
@@ -473,27 +875,32 @@ class OpenCodeRuntime(AgentRuntime):
         on_event: EventSink | None = None,
     ) -> RuntimeResult:
         session_id = request.session_id
+        prompt_text = request.prompt
+        if request.system_prompt:
+            prompt_text = (
+                f"{request.system_prompt.strip()}\n\n{request.prompt.strip()}"
+            ).strip()
         try:
             if not session_id:
                 session_id = self.start_session(request)
             if on_event is not None:
                 on_event(RuntimeEvent(kind="started", text=request.role))
-            payload: dict[str, Any] = {
-                "parts": [{"type": "text", "text": request.prompt}],
-            }
-            if request.system_prompt:
-                payload["system"] = request.system_prompt
-            if request.provider and request.model:
-                payload["model"] = {
-                    "providerID": request.provider,
-                    "modelID": request.model,
-                }
             if token is not None:
                 token.raise_if_cancelled()
-            response = self._http().post(f"/session/{session_id}/message", json=payload)
+            response = self._http().post(
+                f"/api/session/{session_id}/prompt",
+                json={"text": prompt_text},
+            )
         except Cancelled as exc:
             return RuntimeResult(
                 ok=False, error=str(exc), external_session_id=session_id
+            )
+        except RuntimeUnavailable as exc:
+            return RuntimeResult(
+                ok=False,
+                error=str(exc),
+                external_session_id=session_id,
+                retry_after_seconds=exc.retry_after_seconds,
             )
         except httpx.TimeoutException:
             self.cancel(session_id)
@@ -508,57 +915,56 @@ class OpenCodeRuntime(AgentRuntime):
                 error=f"opencode is not reachable at {self.base_url}: {exc}",
                 external_session_id=session_id,
             )
-        except RuntimeUnavailable as exc:
-            return RuntimeResult(ok=False, error=str(exc) if str(exc) else str(exc))
         if response.status_code >= 400:
             return RuntimeResult(
                 ok=False,
-                error=(
-                    f"opencode returned {response.status_code}: {response.text[:400]}"
-                ),
+                error=f"opencode returned {response.status_code}: "
+                f"{response.text[:400]}",
                 external_session_id=session_id,
             )
         try:
-            data = response.json()
-        except ValueError:
+            wait_error = self._wait_for_turn(session_id, token)
+        except RuntimeUnavailable as exc:
             return RuntimeResult(
                 ok=False,
-                error="opencode returned a non-JSON response",
+                error=str(exc),
                 external_session_id=session_id,
+                retry_after_seconds=exc.retry_after_seconds,
             )
-        if not isinstance(data, Mapping):
+        if wait_error:
+            return RuntimeResult(
+                ok=False, error=wait_error, external_session_id=session_id
+            )
+        if token is not None and token.cancelled:
+            self.cancel(session_id)
+            return RuntimeResult(
+                ok=False, error="cancelled", external_session_id=session_id
+            )
+        try:
+            messages = self._fetch_messages(session_id)
+            reply_text, tool_calls, usage = _parse_transcript(messages)
+        except RuntimeUnavailable as exc:
             return RuntimeResult(
                 ok=False,
-                error="opencode returned an unexpected response shape",
+                error=str(exc),
                 external_session_id=session_id,
+                retry_after_seconds=exc.retry_after_seconds,
             )
-        text, tool_calls = self._parts_of(data)
-        info = data.get("info") if isinstance(data.get("info"), Mapping) else {}
-        error = ""
-        if info.get("error") and isinstance(info.get("error"), Mapping):
-            error = str(
-                info["error"].get("data", {}).get("message")
-                if isinstance(info["error"].get("data"), Mapping)
-                else info["error"]
-            )
-        if on_event is not None and text:
-            on_event(RuntimeEvent(kind="text", text=text))
+        if on_event is not None and reply_text:
+            on_event(RuntimeEvent(kind="text", text=reply_text))
         return RuntimeResult(
-            ok=bool(text) and not error,
-            text=text,
+            ok=True,
+            text=reply_text,
             external_session_id=session_id,
             tool_calls=tool_calls,
-            error=error or ("" if text else "opencode returned no text"),
-            usage=dict(info.get("tokens") or {})
-            if isinstance(info.get("tokens"), Mapping)
-            else {},
+            usage=usage,
         )
 
     def cancel(self, external_id: str) -> bool:
         if not external_id:
             return False
         try:
-            response = self._http().post(f"/session/{external_id}/abort")
+            response = self._http().post(f"/api/session/{external_id}/interrupt")
             return response.status_code == 200
         except (httpx.HTTPError, RuntimeUnavailable):
             return False
@@ -571,31 +977,6 @@ class OpenCodeRuntime(AgentRuntime):
             client.close()
         if server is not None:
             server.stop()
-
-
-def build_runtime(
-    name: str,
-    *,
-    base_url: str = "http://127.0.0.1:4096",
-    command: str = "opencode",
-    password_env: str = "OPENCODE_SERVER_PASSWORD",
-    workspace: str = "",
-    start_server: bool = False,
-    timeout: float = 900.0,
-) -> AgentRuntime | None:
-    """The runtime named by configuration, or ``None`` when unset."""
-    if name == "opencode":
-        return OpenCodeRuntime(
-            base_url=base_url,
-            password=os.environ.get(password_env, ""),
-            command=command,
-            workspace=workspace,
-            start_server=start_server,
-            timeout=timeout,
-        )
-    if name == "fake":
-        return FakeRuntime()
-    return None
 
 
 __all__ = [
@@ -611,5 +992,10 @@ __all__ = [
     "RuntimeResult",
     "RuntimeUnavailable",
     "RuntimeError_",
-    "build_runtime",
+    "agent_for_role",
+    "discover_opencode_service",
+    "find_opencode_cli",
+    "opencode_service_file",
+    "read_opencode_service_password",
+    "resolve_opencode_password",
 ]

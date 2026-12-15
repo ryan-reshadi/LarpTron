@@ -28,6 +28,7 @@ from ultron.orchestrator.roles import SUPERVISOR, plan_prompt, system_prompt
 from ultron.orchestrator.runtime import (
     AgentRuntime,
     CancellationToken,
+    Cancelled,
     RuntimeEvent,
     RuntimeRequest,
 )
@@ -155,11 +156,53 @@ class Supervisor:
                 "no agent runtime is configured; set ULTRON_ORCHESTRATOR_RUNTIME"
             )
         runtime = self.runtime_factory(role, entry, workspace)
-        if runtime is None or not runtime.available():
+        if runtime is None:
             raise ProviderUnavailable(
                 f"the {entry.provider} runtime is not reachable; the request is "
                 "parked and will resume when it is available"
             )
+        try:
+            if not runtime.available():
+                raise ProviderUnavailable(
+                    f"the {entry.provider} runtime is not reachable; the request "
+                    "is parked and will resume when it is available"
+                )
+            return self._run_with_runtime(
+                runtime,
+                role,
+                entry,
+                prompt=prompt,
+                system=system,
+                mission_id=mission_id,
+                conversation_id=conversation_id,
+                workspace=workspace,
+                token=token,
+            )
+        finally:
+            self._close_runtime(runtime)
+
+    @staticmethod
+    def _close_runtime(runtime: Any) -> None:
+        close = getattr(runtime, "close", None)
+        if callable(close):
+            try:
+                close()
+            except Exception:  # noqa: BLE001 - closing never hides the outcome
+                logger.debug("could not close the runtime", exc_info=True)
+
+    def _run_with_runtime(
+        self,
+        runtime: AgentRuntime,
+        role: str,
+        entry: ModelEntry,
+        *,
+        prompt: str,
+        system: str = "",
+        mission_id: str = "",
+        conversation_id: str = "",
+        workspace: str = "",
+        token: CancellationToken | None = None,
+    ) -> tuple[str, str, str]:
         session = self.store.create_session(
             role=role,
             mission_id=mission_id,
@@ -192,6 +235,9 @@ class Supervisor:
                 token=token,
                 on_event=lambda event: self._on_event(session.session_id, event),
             )
+        except Cancelled:
+            self.store.update_session(session.session_id, state="cancelled")
+            raise
         except ProviderUnavailable:
             self.store.update_session(
                 session.session_id, state="failed", error="provider unavailable"
@@ -203,15 +249,24 @@ class Supervisor:
             )
             raise ProviderUnavailable(f"the {entry.provider} session failed: {exc}")
         if not result.ok:
+            error = result.error or "the model returned no reply"
+            if (token is not None and token.cancelled) or error == "cancelled":
+                self.store.update_session(session.session_id, state="cancelled")
+                raise Cancelled(error or "the mission was cancelled")
             self.store.update_session(
                 session.session_id,
                 state="failed",
-                error=(result.error or "no reply")[:2000],
+                error=error[:2000],
             )
+            retry_after = float(getattr(result, "retry_after_seconds", 0.0) or 0.0)
             self.registry.mark_unavailable(
-                entry, result.error or "the runtime returned no reply"
+                entry,
+                error,
+                retry_after_seconds=min(retry_after, 86400.0)
+                if retry_after > 0
+                else 60.0,
             )
-            raise ProviderUnavailable(result.error or "the model returned no reply")
+            raise ProviderUnavailable(error)
         self.store.update_session(
             session.session_id, state="completed", last_event="reply received"
         )

@@ -86,8 +86,10 @@ def _review_pass() -> str:
 
 
 @pytest.fixture
-def stub():
-    server = StubOpenCode()
+def stub(monkeypatch):
+    monkeypatch.delenv("OPENCODE_PASSWORD", raising=False)
+    monkeypatch.setenv("OPENCODE_SERVER_PASSWORD", "stub-password")
+    server = StubOpenCode(password="stub-password")
     try:
         yield server
     finally:
@@ -307,9 +309,14 @@ class TestAdapterContract:
         assert run.text == "no change"
         assert run.model == "opencode/free-model-1"
         call = stub.calls[-1]
-        assert call.model == {"providerID": "opencode", "modelID": "free-model-1"}
+        assert call.model == {"providerID": "opencode", "id": "free-model-1"}
         assert call.session_id.startswith("stub-session-")
+        assert call.agent == "build"
+        assert call.location == {
+            "directory": str(project.path.resolve())
+        }
         assert "Implementer" in call.system
+        assert "Work only inside /tmp/nowhere." in call.prompt
         assert stub.unscripted == []
 
     def test_an_http_error_is_reported_not_invented(

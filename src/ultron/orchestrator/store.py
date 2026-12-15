@@ -11,6 +11,7 @@ import json
 import sqlite3
 import threading
 import time
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, Iterable, Mapping, Sequence
 
@@ -35,7 +36,7 @@ from ultron.orchestrator.models import (
     new_id,
 )
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 DEFAULT_PAGE = 100
 MAX_PAGE = 500
 
@@ -229,6 +230,21 @@ _SCHEMA = (
         created_at  REAL NOT NULL
     )
     """,
+    """
+    CREATE TABLE IF NOT EXISTS notifications (
+        notification_id TEXT PRIMARY KEY,
+        conversation_id TEXT NOT NULL DEFAULT '',
+        mission_id      TEXT NOT NULL DEFAULT '',
+        status          TEXT NOT NULL DEFAULT '',
+        title           TEXT NOT NULL DEFAULT '',
+        summary         TEXT NOT NULL DEFAULT '',
+        body            TEXT NOT NULL DEFAULT '',
+        data            TEXT NOT NULL DEFAULT '{}',
+        read            INTEGER NOT NULL DEFAULT 0,
+        read_at         REAL NOT NULL DEFAULT 0,
+        created_at      REAL NOT NULL
+    )
+    """,
 )
 
 _INDEXES = (
@@ -243,6 +259,8 @@ _INDEXES = (
     "CREATE INDEX IF NOT EXISTS idx_queue_ready ON queue_items "
     "(lane, status, priority, created_at)",
     "CREATE INDEX IF NOT EXISTS idx_changes_mission ON changes (mission_id)",
+    "CREATE INDEX IF NOT EXISTS idx_notifications_conv ON notifications "
+    "(conversation_id, created_at)",
 )
 
 
@@ -281,6 +299,7 @@ class OrchestratorStore:
             self.path, check_same_thread=False, timeout=30.0
         )
         self._conn.row_factory = sqlite3.Row
+        self._tx_depth = 0
         with self._lock:
             self._conn.execute("PRAGMA journal_mode=WAL")
             self._conn.execute("PRAGMA foreign_keys=ON")
@@ -331,7 +350,34 @@ class OrchestratorStore:
 
     def _commit(self) -> None:
         assert self._conn is not None
-        self._conn.commit()
+        if self._tx_depth == 0:
+            self._conn.commit()
+
+    @contextmanager
+    def transaction(self):
+        """Group writes into one atomic transaction; roll back on any error.
+
+        Nested calls share the outer transaction. The store lock is held for
+        the whole block, so readers on this connection cannot observe partial
+        state.
+        """
+        with self._lock:
+            assert self._conn is not None, "orchestrator store is closed"
+            outer = self._tx_depth == 0
+            if outer:
+                self._conn.execute("BEGIN IMMEDIATE")
+            self._tx_depth += 1
+            try:
+                yield self
+            except BaseException:
+                self._tx_depth -= 1
+                if outer:
+                    self._conn.rollback()
+                raise
+            else:
+                self._tx_depth -= 1
+                if outer:
+                    self._conn.commit()
 
     # -- conversations --------------------------------------------------
     def create_conversation(
@@ -1533,15 +1579,41 @@ class OrchestratorStore:
         return self._queue_row(row) if row else None
 
     def claim_next(self, lane: str, worker_id: str) -> QueueItem | None:
-        """Atomically take the highest-priority ready job in one lane."""
+        """Atomically take the highest-priority ready job in one lane.
+
+        Interpretation jobs for one conversation are serialized: a queued
+        message never starts while an earlier message in the same conversation
+        is still being interpreted, even when the lane has several workers.
+        """
         now = _now()
         with self._lock:
-            row = self._execute(
+            rows = self._execute(
                 "SELECT * FROM queue_items WHERE lane = ? AND status = 'queued' "
-                "AND available_at <= ? ORDER BY priority DESC, created_at ASC, id ASC "
-                "LIMIT 1",
+                "AND available_at <= ? ORDER BY priority DESC, created_at ASC, "
+                "id ASC",
                 (lane, now),
-            ).fetchone()
+            ).fetchall()
+            if not rows:
+                return None
+            running = self._execute(
+                "SELECT payload FROM queue_items WHERE status = 'running' "
+                "AND kind = 'interpret_message'"
+            ).fetchall()
+            busy_conversations: set[str] = set()
+            for item in running:
+                payload = _loads(item["payload"], {})
+                conversation_id = str(payload.get("conversation_id") or "")
+                if conversation_id:
+                    busy_conversations.add(conversation_id)
+            row = None
+            for candidate in rows:
+                if candidate["kind"] == "interpret_message":
+                    payload = _loads(candidate["payload"], {})
+                    conversation_id = str(payload.get("conversation_id") or "")
+                    if conversation_id and conversation_id in busy_conversations:
+                        continue
+                row = candidate
+                break
             if row is None:
                 return None
             cursor = self._execute(
@@ -1720,6 +1792,120 @@ class OrchestratorStore:
             ).fetchall()
         return {row["key"]: _loads(row["value"], None) for row in rows}
 
+    # -- notifications --------------------------------------------------
+    def _notification_row(self, row: sqlite3.Row) -> dict[str, Any]:
+        return {
+            "notification_id": row["notification_id"],
+            "conversation_id": row["conversation_id"],
+            "mission_id": row["mission_id"],
+            "status": row["status"],
+            "title": row["title"],
+            "summary": row["summary"],
+            "body": row["body"],
+            "data": _loads(row["data"], {}),
+            "read": bool(row["read"]),
+            "read_at": float(row["read_at"]),
+            "created_at": float(row["created_at"]),
+        }
+
+    def add_notification(
+        self,
+        notification_id: str,
+        *,
+        conversation_id: str = "",
+        mission_id: str = "",
+        status: str = "",
+        title: str = "",
+        summary: str = "",
+        body: str = "",
+        data: Mapping[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        """Insert one notification once. A retry returns the stored row."""
+        with self._lock:
+            existing = self.get_notification(notification_id)
+            if existing is not None:
+                return existing
+            self._execute(
+                "INSERT OR IGNORE INTO notifications (notification_id, "
+                "conversation_id, mission_id, status, title, summary, body, data, "
+                "read, read_at, created_at) VALUES (?,?,?,?,?,?,?,?,0,0,?)",
+                (
+                    str(notification_id)[:200],
+                    str(conversation_id)[:200],
+                    str(mission_id)[:200],
+                    str(status)[:64],
+                    str(title)[:300],
+                    str(summary)[:2000],
+                    str(body)[:1000],
+                    _json(dict(data or {})),
+                    _now(),
+                ),
+            )
+            self._commit()
+        return self.get_notification(notification_id)  # type: ignore[return-value]
+
+    def get_notification(self, notification_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._execute(
+                "SELECT * FROM notifications WHERE notification_id = ?",
+                (notification_id,),
+            ).fetchone()
+        return self._notification_row(row) if row else None
+
+    def list_notifications(
+        self,
+        *,
+        conversation_id: str | None = None,
+        mission_id: str | None = None,
+        unread_only: bool = False,
+        limit: int = 50,
+    ) -> list[dict[str, Any]]:
+        limit = max(1, min(int(limit), MAX_PAGE))
+        clauses: list[str] = []
+        params: list[Any] = []
+        if conversation_id:
+            clauses.append("conversation_id = ?")
+            params.append(conversation_id)
+        if mission_id:
+            clauses.append("mission_id = ?")
+            params.append(mission_id)
+        if unread_only:
+            clauses.append("read = 0")
+        sql = "SELECT * FROM notifications"
+        if clauses:
+            sql += " WHERE " + " AND ".join(clauses)
+        sql += " ORDER BY created_at DESC, rowid DESC LIMIT ?"
+        params.append(limit)
+        with self._lock:
+            rows = self._execute(sql, params).fetchall()
+        return [self._notification_row(row) for row in rows]
+
+    def mark_notification_read(self, notification_id: str) -> dict[str, Any]:
+        with self._lock:
+            if self.get_notification(notification_id) is None:
+                raise NotFound(f"no notification {notification_id}")
+            self._execute(
+                "UPDATE notifications SET read=1, read_at=? "
+                "WHERE notification_id=? AND read=0",
+                (_now(), notification_id),
+            )
+            self._commit()
+        return self.get_notification(notification_id)  # type: ignore[return-value]
+
+    def unread_notification_count(self, conversation_id: str = "") -> int:
+        with self._lock:
+            if conversation_id:
+                row = self._execute(
+                    "SELECT COUNT(*) AS n FROM notifications WHERE read = 0 "
+                    "AND conversation_id = ?",
+                    (conversation_id,),
+                ).fetchone()
+            else:
+                row = self._execute(
+                    "SELECT COUNT(*) AS n FROM notifications WHERE read = 0"
+                ).fetchone()
+        return int(row["n"])
+
     # -- idempotency ----------------------------------------------------
     def claim_operation(self, key: str, *, kind: str, subject_id: str) -> bool:
         """True the first time, False for a replay. Never raises on a replay."""
@@ -1749,6 +1935,7 @@ class OrchestratorStore:
                 "changes",
                 "audit_events",
                 "queue_items",
+                "notifications",
             ):
                 row = self._execute(f"SELECT COUNT(*) AS n FROM {name}").fetchone()
                 result[name] = int(row["n"])

@@ -7,6 +7,7 @@ from typing import Any, Iterable
 
 from ultron.orchestrator.models import (
     MISSION_TERMINAL,
+    MessageState,
     Mission,
     MissionState,
     NotFound,
@@ -15,6 +16,10 @@ from ultron.orchestrator.models import (
     TaskState,
     ensure_mission_move,
     mission_scope_digest,
+)
+from ultron.orchestrator.notifications import (
+    background_acknowledgement,
+    ensure_terminal_notification,
 )
 
 
@@ -120,6 +125,20 @@ class MissionService:
             message="approved",
         )
         self.enqueue_run(approved)
+        if approved.conversation_id and self.store.get_conversation(
+            approved.conversation_id
+        ) is not None:
+            self.store.add_message(
+                approved.conversation_id,
+                role="assistant",
+                content=(
+                    f"Approved mission {approved.mission_id}. "
+                    + background_acknowledgement(approved)
+                ),
+                modality="system",
+                state=MessageState.COMPLETED.value,
+                mission_ids=[approved.mission_id],
+            )
         return approved
 
     def reject(self, mission_id: str, reason: str = "rejected by the user") -> Mission:
@@ -141,6 +160,7 @@ class MissionService:
             mission_id=mission_id,
             message=reason,
         )
+        ensure_terminal_notification(self.store, mission_id)
         return rejected
 
     def pause(self, mission_id: str, reason: str = "paused") -> Mission:
@@ -163,10 +183,13 @@ class MissionService:
     def cancel(self, mission_id: str, reason: str = "cancelled") -> Mission:
         mission = self.get(mission_id)
         if MissionState(mission.state) in MISSION_TERMINAL:
+            ensure_terminal_notification(self.store, mission_id)
             return mission
-        return self.store.transition_mission(
+        cancelled = self.store.transition_mission(
             mission_id, MissionState.CANCELLED, reason=reason
         )
+        ensure_terminal_notification(self.store, mission_id)
+        return cancelled
 
     def block(
         self,

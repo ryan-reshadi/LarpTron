@@ -11,7 +11,9 @@ Safety (OWASP LLM01/LLM06, memory poisoning):
 - Screen reading uses the LOCAL vision model only: screenshots never leave the PC.
 - Files: only the user's own folders are searched, secret-looking files are
   never listed, only files from the last search can be opened, and opening a
-  program/script or moving a file needs a yes.
+  program/script or moving a file needs a yes. create_file only writes a new
+  plain text file directly inside one of those folders when the user asked for
+  it, and never overwrites an existing file.
 - Power actions (sleep/restart/shut down) need a yes; lock does not.
 """
 
@@ -158,6 +160,16 @@ TOOLS = [
         "(asks the user first).",
         {"number": _I, "to_folder": _S},
         ["number", "to_folder"],
+    ),
+    _fn(
+        "create_file",
+        "Create a new plain text file directly inside one of the user's folders: Desktop, Documents, "
+        "Downloads, Pictures, Videos or Music. Give folder (for example 'Downloads'), name (for "
+        "example 'test.txt', with a plain-text extension such as .txt, .md, .csv, .json or .log) and "
+        "the full text as content (the complete requested text, not just an example). Never use a "
+        "path or a username. It will not overwrite an existing file.",
+        {"folder": _S, "name": _S, "content": _S},
+        ["folder", "name", "content"],
     ),
     _fn(
         "read_clipboard",
@@ -493,6 +505,30 @@ _RISKY_EXT = {
     ".img",
 }
 _LAST_FILES: list[Path] = []
+_CREATE_TEXT_MAX = 200_000
+_CREATE_TEXT_EXT = {
+    ".txt",
+    ".text",
+    ".md",
+    ".markdown",
+    ".csv",
+    ".tsv",
+    ".json",
+    ".log",
+    ".xml",
+    ".yaml",
+    ".yml",
+    ".ini",
+    ".toml",
+    ".rst",
+}
+_CREATE_ACTION = re.compile(r"\b(create|make|write|save|add|generate|put|new)\b", re.I)
+_CREATE_TARGET = re.compile(
+    r"(\b(file|document|doc|text|note|notes|list|folder|downloads?|documents?|desktop|txt|csv|md|json|log)\b"
+    r"|\.\w{1,8}\b)",
+    re.I,
+)
+_BAD_FILENAME = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 
 
 def _roots(folder: str | None) -> list[Path]:
@@ -544,6 +580,44 @@ def _show(p: Path) -> str:
         return str(p.relative_to(_HOME))  # no username/full path to the cloud
     except ValueError:
         return p.name
+
+
+def _resolve_create(args: dict[str, Any]) -> tuple[Path | None, str]:
+    """Resolve a create_file request to a new file in one allowed folder."""
+    raw_folder = str(args.get("folder") or "").strip()
+    raw_name = str(args.get("name") or "").strip()
+    canonical = next((f for f in _FOLDERS if f.lower() == raw_folder.lower()), None)
+    if canonical is None:
+        return None, (
+            "Choose one of these folders: "
+            + ", ".join(_FOLDERS)
+            + ". Use folder and name, not a full path."
+        )
+    if (
+        not raw_name
+        or len(raw_name) > 120
+        or raw_name in {".", ".."}
+        or _BAD_FILENAME.search(raw_name)
+    ):
+        return None, "Give a simple file name such as test.txt, without a folder path."
+    if _SECRET_FILE.search(raw_name):
+        return None, "I don't create files with secret-looking names."
+    if Path(raw_name).suffix.lower() not in _CREATE_TEXT_EXT:
+        return None, (
+            "I only create plain text files with extensions such as "
+            ".txt, .md, .csv, .json or .log."
+        )
+    roots = _roots(canonical)
+    if not roots:
+        return None, f"I couldn't find your {canonical} folder."
+    root = next((r for r in roots if r.name.lower() == canonical.lower()), roots[0])
+    dest = root / raw_name
+    try:
+        if dest.parent.resolve() != root.resolve():
+            return None, "I can only create files directly inside your own folders."
+    except OSError:
+        return None, f"I couldn't find your {canonical} folder."
+    return dest, canonical
 
 
 def _clipboard() -> str:
@@ -796,6 +870,35 @@ def run(name: str, args: dict[str, Any], said: str) -> Any:
             }
         os.startfile(str(p))  # noqa: S606 -- a non-executable file the user searched for
         return f"Opened {p.name}."
+
+    if name == "create_file":
+        request = str(said or "")
+        if not (_CREATE_ACTION.search(request) and _CREATE_TARGET.search(request)):
+            return "Only create files when the user explicitly asks you to."
+        content = args.get("content")
+        if content is None:
+            return "Tell me the text to put in the file (use the content field)."
+        if not isinstance(content, str):
+            content = str(content)
+        if len(content) > _CREATE_TEXT_MAX:
+            return (
+                f"That text is too long to write (limit {_CREATE_TEXT_MAX} characters)."
+            )
+        dest, detail = _resolve_create(args)
+        if dest is None:
+            return detail
+        try:
+            with dest.open("x", encoding="utf-8", newline="\n") as handle:
+                handle.write(content)
+        except FileExistsError:
+            return (
+                f"{_show(dest)} already exists in {detail}; I didn't overwrite it. "
+                "Choose another name."
+            )
+        except OSError as exc:
+            return f"I couldn't create that file: {exc}"
+        shown = _show(dest).replace("\\", "/")
+        return f"Created {shown} ({len(content)} characters)."
 
     if name == "read_clipboard":
         if not _asked(said, r"\b(clipboard|copied|copy|paste)\b"):

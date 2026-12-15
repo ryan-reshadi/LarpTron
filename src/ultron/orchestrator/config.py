@@ -13,6 +13,7 @@ import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Mapping
+from urllib.parse import urlparse
 
 from ultron.orchestrator.models import Lane, OrchestratorError
 
@@ -25,6 +26,15 @@ DEFAULT_HOME = Path.home() / ".openjarvis"
 DEFAULT_WORKSPACE_ROOT = DEFAULT_HOME / "workspaces"
 DEFAULT_MODELS_FILE = DEFAULT_HOME / "orchestrator-models.json"
 DEFAULT_CHECKS_FILE = DEFAULT_HOME / "orchestrator-checks.json"
+
+# Magnitude's loopback OpenAI-compatible inference API.
+DEFAULT_MAGNITUDE_BASE_URL = "http://127.0.0.1:10100/inference/v1"
+# Initial local candidate, verified with GET /models on Magnitude. Override with
+# ULTRON_LOCAL_MODEL_ID; an exact id returned by Magnitude is required.
+DEFAULT_LOCAL_MODEL_ID = (
+    "hf:nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-4GB/"
+    "Nemotron-3.5-Bolt-E4B-Q4_K_M.gguf"
+)
 
 # risky shell commands and protected directories are refused before any
 # runtime sees them.
@@ -91,7 +101,7 @@ class OrchestratorConfig:
     checks_path: str = str(DEFAULT_CHECKS_FILE)
     runtime: str = "none"
     opencode_command: str = "opencode"
-    opencode_base_url: str = "http://127.0.0.1:4096"
+    opencode_base_url: str = ""
     opencode_api_key_env: str = "OPENCODE_API_KEY"
     opencode_start_server: bool = False
     paid_inference_authorized: bool = False
@@ -114,6 +124,18 @@ class OrchestratorConfig:
     check_env_passthrough: tuple[str, ...] = ()
     approval_required_risk: str = "high"
     telemetry: bool = False
+    # Local text interpretation layer (Magnitude-backed by default from env).
+    local_provider: str = "none"
+    magnitude_base_url: str = DEFAULT_MAGNITUDE_BASE_URL
+    local_model: str = DEFAULT_LOCAL_MODEL_ID
+    local_temperature: float = 0.0
+    local_max_tokens: int = 600
+    local_timeout: float = 30.0
+    local_model_check_ttl: float = 30.0
+    local_reasoning_effort: str = "none"
+    local_prompt_path: str = ""
+    local_max_recent_entities: int = 5
+    local_max_relevant_entities: int = 10
 
     def __post_init__(self) -> None:
         if not self.lane_concurrency:
@@ -143,9 +165,9 @@ class OrchestratorConfig:
             checks_path=str(home / "orchestrator-checks.json"),
             runtime=(env.get("ULTRON_ORCHESTRATOR_RUNTIME") or "none").strip().lower(),
             opencode_command=env.get("ULTRON_OPENCODE_COMMAND") or "opencode",
-            opencode_base_url=(
-                env.get("ULTRON_OPENCODE_URL") or "http://127.0.0.1:4096"
-            ).rstrip("/"),
+            opencode_base_url=(env.get("ULTRON_OPENCODE_URL") or "")
+            .strip()
+            .rstrip("/"),
             opencode_api_key_env="OPENCODE_API_KEY",
             opencode_start_server=_bool(env, "ULTRON_OPENCODE_START_SERVER", False),
             paid_inference_authorized=_bool(
@@ -167,6 +189,39 @@ class OrchestratorConfig:
                 part.strip()
                 for part in (env.get("ULTRON_CHECK_ENV_PASSTHROUGH") or "").split(",")
                 if part.strip()
+            ),
+            local_provider=(env.get("ULTRON_LOCAL_PROVIDER") or "magnitude")
+            .strip()
+            .lower(),
+            magnitude_base_url=(
+                env.get("ULTRON_MAGNITUDE_BASE_URL") or DEFAULT_MAGNITUDE_BASE_URL
+            )
+            .strip()
+            .rstrip("/"),
+            local_model=(
+                env.get("ULTRON_LOCAL_MODEL_ID") or DEFAULT_LOCAL_MODEL_ID
+            ).strip(),
+            local_temperature=_float(
+                env, "ULTRON_LOCAL_TEMPERATURE", 0.0, 0.0, 2.0
+            ),
+            local_max_tokens=_int(
+                env, "ULTRON_LOCAL_MAX_TOKENS", 600, 16, 8192
+            ),
+            local_timeout=_float(env, "ULTRON_LOCAL_TIMEOUT", 30.0, 1.0, 300.0),
+            local_model_check_ttl=_float(
+                env, "ULTRON_LOCAL_MODEL_CHECK_TTL", 30.0, 0.0, 3600.0
+            ),
+            local_reasoning_effort=(
+                env.get("ULTRON_LOCAL_REASONING_EFFORT") or "none"
+            )
+            .strip()
+            .lower(),
+            local_prompt_path=(env.get("ULTRON_LOCAL_PROMPT_PATH") or "").strip(),
+            local_max_recent_entities=_int(
+                env, "ULTRON_LOCAL_MAX_RECENT_ENTITIES", 5, 1, 20
+            ),
+            local_max_relevant_entities=_int(
+                env, "ULTRON_LOCAL_MAX_RELEVANT_ENTITIES", 10, 1, 20
             ),
         )
         overrides = env.get("ULTRON_LANE_CONCURRENCY")
@@ -208,7 +263,9 @@ class OrchestratorConfig:
                 "ULTRON_PAID_INFERENCE_AUTHORIZED=1 needs "
                 "ULTRON_PAID_INFERENCE_PROVIDERS to name each provider"
             )
-        if not self.opencode_base_url.startswith(("http://", "https://")):
+        if self.opencode_base_url and not self.opencode_base_url.startswith(
+            ("http://", "https://")
+        ):
             raise ConfigError("ULTRON_OPENCODE_URL must start with http:// or https://")
         for lane in Lane:
             if self.lane_concurrency.get(lane.value, 0) < 1:
@@ -225,6 +282,58 @@ class OrchestratorConfig:
                     "ULTRON_CHECK_ENV_PASSTHROUGH must list plain variable names, "
                     f"not {name!r}"
                 )
+        if self.local_provider not in {"none", "magnitude"}:
+            raise ConfigError(
+                "ULTRON_LOCAL_PROVIDER must be one of none or magnitude, "
+                f"not {self.local_provider!r}"
+            )
+        if not self.magnitude_base_url.startswith(("http://", "https://")):
+            raise ConfigError(
+                "ULTRON_MAGNITUDE_BASE_URL must start with http:// or https://"
+            )
+        parsed_magnitude = urlparse(self.magnitude_base_url)
+        if (parsed_magnitude.hostname or "").lower() not in {
+            "127.0.0.1",
+            "localhost",
+            "::1",
+        }:
+            raise ConfigError(
+                "ULTRON_MAGNITUDE_BASE_URL must use loopback so Magnitude's "
+                "network access is never enabled by OpenUltron"
+            )
+        if self.local_provider == "magnitude" and not self.local_model.strip():
+            raise ConfigError(
+                "ULTRON_LOCAL_MODEL_ID is required for the Magnitude provider; "
+                "use an exact id from GET /inference/v1/models"
+            )
+        if not 0.0 <= float(self.local_temperature) <= 2.0:
+            raise ConfigError("ULTRON_LOCAL_TEMPERATURE must be between 0 and 2")
+        if not 16 <= int(self.local_max_tokens) <= 8192:
+            raise ConfigError("ULTRON_LOCAL_MAX_TOKENS must be between 16 and 8192")
+        if not 1.0 <= float(self.local_timeout) <= 300.0:
+            raise ConfigError("ULTRON_LOCAL_TIMEOUT must be between 1 and 300")
+        if not 0.0 <= float(self.local_model_check_ttl) <= 3600.0:
+            raise ConfigError(
+                "ULTRON_LOCAL_MODEL_CHECK_TTL must be between 0 and 3600"
+            )
+        if str(self.local_reasoning_effort).lower() not in {
+            "",
+            "none",
+            "low",
+            "medium",
+            "high",
+        }:
+            raise ConfigError(
+                "ULTRON_LOCAL_REASONING_EFFORT must be none, low, medium or high"
+            )
+        if not 1 <= int(self.local_max_recent_entities) <= 20:
+            raise ConfigError(
+                "ULTRON_LOCAL_MAX_RECENT_ENTITIES must be between 1 and 20"
+            )
+        if not 1 <= int(self.local_max_relevant_entities) <= 20:
+            raise ConfigError(
+                "ULTRON_LOCAL_MAX_RELEVANT_ENTITIES must be between 1 and 20"
+            )
 
     def payments_blocked(self) -> bool:
         return not self.paid_inference_authorized
@@ -248,6 +357,14 @@ class OrchestratorConfig:
             "check_env_passthrough": list(self.check_env_passthrough),
             "models_path": self.models_path,
             "checks_path": self.checks_path,
+            "local_provider": self.local_provider,
+            "magnitude_base_url": self.magnitude_base_url,
+            "local_model": self.local_model,
+            "local_temperature": self.local_temperature,
+            "local_max_tokens": self.local_max_tokens,
+            "local_timeout": self.local_timeout,
+            "local_reasoning_effort": self.local_reasoning_effort,
+            "local_prompt_path": self.local_prompt_path,
         }
 
 
@@ -272,6 +389,8 @@ def load_checks_file(path: str) -> list[str]:
 
 __all__ = [
     "ConfigError",
+    "DEFAULT_LOCAL_MODEL_ID",
+    "DEFAULT_MAGNITUDE_BASE_URL",
     "DEFAULT_MODELS_FILE",
     "DEFAULT_PROTECTED_PATHS",
     "DEFAULT_WORKSPACE_ROOT",

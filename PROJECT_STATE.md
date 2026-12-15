@@ -24,12 +24,41 @@ milestones are committed and unchanged.
   when they would put a check in the canonical project, and the canonical
   project is fingerprinted around every check. The audit confirms that checks
   are **not** filesystem-confined; see D-021.
-- OpenCode adapter over real HTTP: **proven against a scripted stub server**
-  (`tests/orchestrator/stub_opencode.py`) that speaks `/global/health`,
-  `POST /session`, `POST /session/{id}/message` and `POST /session/{id}/abort`.
-- Live hosted model: **still not exercised on this PC.** No real
-  `opencode serve` and no free hosted model are registered here. Without an
-  eligible model a mission becomes `blocked_provider_unavailable` by design.
+- OpenCode adapter over real HTTP: **OpenCode 2.5.1 v2 API** (`GET /api/info`,
+  `POST /api/session`, `POST /api/session/{id}/prompt`,
+  `POST /api/experimental/session/{id}/wait`, `GET /api/session/{id}/message`,
+  interrupt and delete). It discovers the OpenCode service through its CLI
+  (starting the background service when needed) and authenticates with Basic
+  auth using the password from `~/.config/opencode/service.json`. The v2 stub
+  (`tests/orchestrator/stub_opencode.py`) and adapter contract tests
+  (`tests/orchestrator/test_opencode_v2_runtime.py`) cover the protocol.
+- Live hosted model: **verified on 2026-12-15.** A live mission on a scratch Git
+  repository reached `accepted` through the running OpenCode service with the
+  free model `opencode/nemotron-3.5-super-vl-free`: one implementer session, CIM
+  check, fast-forward integration, one reviewer session and 6/6 acceptance
+  checks. See D-022.
+- Free model registry and cold start: `~/.openjarvis/orchestrator-models.json`
+  lists ten free OpenCode models and `~/.openjarvis/orchestrator.env` holds the
+  local server settings. `Start Ultron.cmd` runs `ultron.launcher`, which loads
+  that env file, finds or starts the OpenCode service, starts or reuses the API
+  with `runtime=opencode`, starts or reuses the HUD, and opens the HUD. A full
+  cold start was verified from `Start Ultron.cmd` with the OpenCode Desktop app
+  closed, its background service stopped, and the API and HUD stopped: the
+  launcher restarted the OpenCode service with its CLI, then started the API
+  (`runtime=opencode`, ten models) and the HUD.
+- Local text interpretation (2026-12-15): **implemented and live-tested against
+  Magnitude on loopback** with Nemotron 3.5 Bolt E4B Q4_K_M. The prompt template
+  is stored at `src/ultron/orchestrator/prompts/LOCAL_INTERPRETATION_PROMPT.md`;
+  see `docs/architecture/local-interpretation.md`.
+- Background work and completion notices (2026-12-15): mission requests return
+  an immediate acknowledgement and leave the conversation open for new prompts.
+  Each terminal mission persists one bounded completion packet, one durable
+  notification and one concise conversation message (idempotent across retries,
+  restarts and reconnects). Follow-ups are answered from retained packet data
+  without another agent run; status questions about active jobs bind to the
+  running mission without starting duplicate work. Notification API, restart
+  backfill and focused tests are in `docs/architecture/local-interpretation.md`
+  and `test_notifications.py`.
 
 ## Implemented and verified by tests
 
@@ -59,17 +88,39 @@ milestones are committed and unchanged.
 | Mission pipeline: implement → integrate → review → accept, tasks closed, audit trail | `test_orchestrator_flows.py::TestMissionPipeline` |
 | Review revision: integrated change reverted, fresh revision, second review passes | `test_a_review_revision_reverts_and_retries` |
 | Real HTTP adapter path, `say` path and forced conflict over a scripted server | `test_orchestrator_live_stub.py` |
+| OpenCode v2 adapter: Basic auth, session payload, transcript parsing, pagination, failures, timeout, cancellation, discovery | `tests/orchestrator/test_opencode_v2_runtime.py` |
+| Reviewer model rotation: a rate-limited free model is marked unavailable and the next eligible free model reviews the diff | `test_orchestrator_core.py::TestModelRotation::test_a_failed_reviewer_rotates_to_the_next_free_model` |
+| Test/tool caches never enter a change: workspace diffs and CIM commits exclude `__pycache__`, `.pytest_cache` and similar artifacts | `test_orchestrator_core.py::TestWorkspaces::test_test_run_artifacts_are_not_part_of_a_change`, `tests/cim/test_cim_file_shapes.py::TestFileShapes::test_check_artifacts_are_not_committed` |
+| Live mission on OpenCode 2.5.1 with a free hosted model (manual run, 2026-12-15): implementer → CIM check → integration → reviewer → accepted | mission `mission-2ecce07d8cde` in `~/.openjarvis/orchestrator.db`; scratch repo removed after verification |
 | CIM: validation, duplicate refusal, three-way apply, conflicts, revision, checks, recovery | `tests/cim` |
 | CIM file shapes: delete and rename integrate; binary content fails cleanly; missing base revision is refused | `tests/cim/test_cim_file_shapes.py` |
 | CIM stays standalone (no `ultron` import) | `tests/cim`; `pyproject.toml` lists both packages |
 | Speech, permission tiers, durable checkpoints | `test_orchestrator_speech_permissions.py` |
+| Local text layer: typed/speech equivalence, strict JSON and schema validation, transactional apply, clarification/no-op/error outcomes, per-conversation ordering, bounded context | `test_local_interpretation.py` |
+| Magnitude adapter: `/models` model check, `/chat/completions` exact model, loopback config, HTTP/timeout/invalid-reply errors, API status route, no fallback | `test_local_magnitude.py` |
+| Live local smoke against Magnitude + Nemotron 3.5 Bolt | `test_local_interpretation_live.py` (opt-in `ULTRON_RUN_LIVE_TESTS=1`), `scripts/benchmark_local_interpretation.py` |
 | HTTP surface, CLI and the local web page | `test_orchestrator_api.py` |
+| Background acknowledgement, completion packets, idempotent notices, concurrent missions, restart backfill, retained follow-ups and notification API | `test_notifications.py` |
 
-Last full run of the new suites: **274 passed, 2 skipped** (`tests/orchestrator`
-172 collected, 1 skipped; `tests/cim` 104 collected, 1 skipped). Each skip is a
-symbolic link that this Windows account cannot create (`WinError 1314`); a
-junction covers the same property on this platform. `ruff check` is clean on
-both packages, the new server module and both test trees.
+Last full run of the new suites before D-022: **274 passed, 2 skipped**
+(`tests/orchestrator` 172 collected, 1 skipped; `tests/cim` 104 collected,
+1 skipped). Each skip is a symbolic link that this Windows account cannot
+create (`WinError 1314`); a junction covers the same property on this platform.
+After D-022, earlier focused runs passed: `test_orchestrator_core.py`,
+`test_orchestrator_flows.py`, `test_orchestrator_live_stub.py` and
+`test_opencode_v2_runtime.py` (**139 passed**), `test_orchestrator_api.py` plus
+the live-stub and v2 suites (**85 passed**), and `tests/cim/test_cim_file_shapes.py`
+(**6 passed**). After the audit fixes and new launcher tests,
+`test_launcher.py` with the core, flows, live-stub, v2 and file-shapes suites
+passed (**162 passed**). `ruff check` is clean on both packages, the launcher,
+the new server module and both test trees. After the background notification
+audit, `tests/orchestrator`, `tests/cim` and `tests/server/test_ultron_local_mode.py`
+passed together (**430 passed, 3 skipped**; the skips are two platform symlink
+cases and the opt-in live test in the default run), and the focused notification
+suite passed (**17 passed**). The live Magnitude + Nemotron 3.5 Bolt smoke test
+passed both utterances, and the six-case live benchmark passed 6/6 schema and
+semantic cases with 0 duplicate/invented operations (`ok: true`). `ruff check`
+is clean and the local prompt template is unchanged.
 
 ## End-to-end state
 
@@ -81,7 +132,9 @@ A mission created from a message runs:
    the configured check, fast-forwards the project;
 4. review lane reviews the integrated diff; acceptance recomputes evidence;
 5. mission `accepted`, canonical project contains the file, tree clean, audit
-   complete.
+   complete;
+6. one completion packet and one concise notification are persisted for the
+   terminal mission; follow-ups read the retained packet.
 
 A restart at any stage pauses the mission and records what happened. `/resume`
 queues the job for the recorded stage: review if the change is integrated,
@@ -104,7 +157,14 @@ integration if it was submitted, a revision if the change needs one.
 
 ## Not done / limits
 
-- A real `opencode serve` and a hosted free model are unverified here.
+- OpenCode's free hosted models enforce per-model usage limits (HTTP 429 with a
+  reset about an hour away). The registry lists ten verified free models; a
+  failed turn marks the model unavailable and the session rotates to the next
+  eligible one. When every model is limited, the mission enters
+  `blocked_provider_unavailable` and retries with backoff. The launcher starts
+  the OpenCode background service with its CLI even when the Desktop app is
+  closed; it falls back to a private `opencode serve` per workspace only when
+  its CLI cannot find or start a service.
 - **The implementer's shell is not OS-sandboxed.** OpenUltron confines the
   project path, the worktree and the route into the project, but the model's own
   tool calls run with the user's account. Run OpenCode with its own permission
@@ -137,16 +197,40 @@ integration if it was submitted, a revision if the change needs one.
   what each one would guarantee on this host.
 - The speech surface accepts transcripts; microphone capture is not part of this
   milestone. No TTS engine is bundled.
+- Local interpretation latency on this PC is about 15.2 s average for six
+  cases (8.1 s time to first token, ~1189 prompt tokens); the 487-token / 5 s /
+  2 s targets are not met. The stored template alone is 661 tokens and the
+  template plus schema floor is 1067 tokens. Schema and semantic accuracy were
+  6/6 with 0 duplicate or invented operations.
 - The web page (`/ui`) is local only and has no login. Do not bind the server to
   a public interface; see `docs/architecture/remote-access.md`.
 - Windows service installation is not implemented.
 
 ## How to run
 
+Local interpretation is enabled by default when configuration comes from the
+environment (`ULTRON_LOCAL_PROVIDER=magnitude`). Start Magnitude with the
+Nemotron 3.5 Bolt model on `127.0.0.1:10100`, then check:
+
 ```bash
-export ULTRON_ORCHESTRATOR_RUNTIME=opencode      # needs an OpenCode server
-export ULTRON_PROJECT_CHECKS='\"python\" -m pytest -q'
-# ~/.openjarvis/orchestrator-models.json must list a free hosted model
+curl http://127.0.0.1:10100/inference/v1/models
+.venv/Scripts/python.exe scripts/benchmark_local_interpretation.py
+```
+
+For remote supervisor missions, start everything with `Start Ultron.cmd` (or
+`.venv\Scripts\python.exe -m ultron.launcher --open`). Settings live in
+`~/.openjarvis/orchestrator.env`; the free model registry is
+`~/.openjarvis/orchestrator-models.json` (copy from
+`configs/ultron/examples/orchestrator-models.example.json`). The launcher
+discovers the running OpenCode 2.x service and its Basic auth automatically;
+`ULTRON_OPENCODE_URL` is optional.
+
+```bash
+# ~/.openjarvis/orchestrator.env (loaded by Start Ultron.cmd)
+ULTRON_ORCHESTRATOR_RUNTIME=opencode
+ULTRON_PROJECT_ROOT=C:\Users\ryanr\Documents\AI
+ULTRON_PROJECT_CHECKS="C:\path\to\venv\python.exe" -m pytest -q
+
 ultron mission status
 ultron mission create "Add a greeting file" --project /path/to/repo \
   --plan "Add greet.txt" --criteria "greet.txt exists"

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 from change_integration_manager import (
     ChangeIntegrationManager,
     ChangeProposal,
@@ -61,6 +63,29 @@ def _submit(service, repo, *, change_id: str, base: str, files, patch: str):
 
 
 class TestFileShapes:
+    def test_check_artifacts_are_not_committed(self, repo: Repo) -> None:
+        repository = GitRepository(roots={"proj": str(repo.path)})
+        staging = Path(repository.create_staging("proj", repo.head()))
+        (staging / "new.txt").write_text("hello\n", encoding="utf-8")
+        (staging / "__pycache__").mkdir()
+        (staging / "__pycache__" / "test_app.cpython-311.pyc").write_bytes(
+            b"\x00\x01\xffbinary"
+        )
+        (staging / ".pytest_cache").mkdir()
+        (staging / ".pytest_cache" / "README.md").write_text(
+            "cache\n", encoding="utf-8"
+        )
+        try:
+            revision = repository.commit(str(staging), "Integrate new.txt")
+        finally:
+            repository.remove_staging(str(staging))
+        committed = git(
+            repo.path, "show", "--name-only", "--format=", revision
+        ).splitlines()
+        assert [item.strip() for item in committed if item.strip()] == ["new.txt"]
+        assert not any("__pycache__" in item for item in committed)
+        assert not any("pytest_cache" in item for item in committed)
+
     def test_a_deleted_file_is_integrated(self, repo: Repo) -> None:
         base = repo.head()
 

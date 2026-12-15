@@ -2,12 +2,103 @@
   "models": [
     {
       "provider": "opencode",
-      "model": "free-model-1",
+      "model": "nemotron-3.5-super-vl-free",
       "cost_class": "free",
       "source": "opencode-free-tier",
       "tools": true,
-      "streaming": true,
-      "context_size": 200000
+      "streaming": false,
+      "context_size": 1048576,
+      "notes": "OpenCode 2.5.1 hosted free model; verified live"
+    },
+    {
+      "provider": "opencode",
+      "model": "nemotron-3.5-lightning-free",
+      "cost_class": "free",
+      "source": "opencode-free-tier",
+      "tools": true,
+      "streaming": false,
+      "context_size": 262144,
+      "notes": "OpenCode 2.5.1 hosted free model; verified live"
+    },
+    {
+      "provider": "opencode",
+      "model": "flint-v1.1-free",
+      "cost_class": "free",
+      "source": "opencode-free-tier",
+      "tools": true,
+      "streaming": false,
+      "context_size": 262144,
+      "notes": "OpenCode 2.5.1 hosted free model; verified live"
+    },
+    {
+      "provider": "opencode",
+      "model": "muse-ember-1.1-free",
+      "cost_class": "free",
+      "source": "opencode-free-tier",
+      "tools": true,
+      "streaming": false,
+      "context_size": 1048576,
+      "notes": "OpenCode 2.5.1 hosted free model; verified live"
+    },
+    {
+      "provider": "opencode",
+      "model": "hy4-flash-free",
+      "cost_class": "free",
+      "source": "opencode-free-tier",
+      "tools": true,
+      "streaming": false,
+      "context_size": 1048576,
+      "notes": "OpenCode 2.5.1 hosted free model; verified live"
+    },
+    {
+      "provider": "opencode",
+      "model": "iceman-free",
+      "cost_class": "free",
+      "source": "opencode-free-tier",
+      "tools": true,
+      "streaming": false,
+      "context_size": 262144,
+      "notes": "OpenCode 2.5.1 hosted free model; verified live"
+    },
+    {
+      "provider": "opencode",
+      "model": "subq-savant-1.4-free",
+      "cost_class": "free",
+      "source": "opencode-free-tier",
+      "tools": true,
+      "streaming": false,
+      "context_size": 4194304,
+      "notes": "OpenCode 2.5.1 hosted free model; verified live"
+    },
+    {
+      "provider": "opencode",
+      "model": "deepseek-v4.1-flash-free",
+      "cost_class": "free",
+      "source": "opencode-free-tier",
+      "tools": true,
+      "streaming": false,
+      "context_size": 200000,
+      "notes": "OpenCode 2.5.1 hosted free model; verified live on a real mission"
+    },
+    {
+      "provider": "opencode",
+      "model": "mimo-v2.6-flash-free",
+      "cost_class": "free",
+      "source": "opencode-free-tier",
+      "tools": true,
+      "streaming": false,
+      "context_size": 200000,
+      "notes": "OpenCode 2.5.1 hosted free model; verified live"
+    },
+    {
+      "provider": "opencode",
+      "model": "big-pickle",
+      "cost_class": "free",
+      "source": "opencode-free-tier",
+      "tools": true,
+      "streaming": false,
+      "context_size": 200000,
+      "notes": "OpenCode 2.5.1 hosted free model; verified live"
     }
   ]
 }

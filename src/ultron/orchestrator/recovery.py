@@ -17,6 +17,7 @@ from ultron.orchestrator.models import (
     MissionState,
     SessionState,
 )
+from ultron.orchestrator.notifications import reconcile_notifications
 
 logger = logging.getLogger(__name__)
 
@@ -38,6 +39,7 @@ def reconcile(store: Any, scheduler: Any = None) -> dict[str, Any]:
         "missions_paused": [],
         "sessions_lost": 0,
         "changes_requeued": 0,
+        "notifications_created": 0,
         "errors": [],
     }
 
@@ -122,6 +124,11 @@ def reconcile(store: Any, scheduler: Any = None) -> dict[str, Any]:
         except Exception as exc:  # noqa: BLE001
             report["errors"].append(f"cim: {exc}")
 
+    try:
+        report["notifications_created"] = reconcile_notifications(store)
+    except Exception as exc:  # noqa: BLE001
+        report["errors"].append(f"notifications: {exc}")
+
     store.append_audit(
         "recovery_completed",
         actor="openultron",
@@ -133,6 +140,7 @@ def reconcile(store: Any, scheduler: Any = None) -> dict[str, Any]:
             "missions_paused": report["missions_paused"],
             "sessions_lost": report["sessions_lost"],
             "changes_requeued": report["changes_requeued"],
+            "notifications_created": report["notifications_created"],
             "errors": report["errors"],
         },
     )

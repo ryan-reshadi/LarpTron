@@ -18,13 +18,11 @@ from ultron.orchestrator.models import (
     OrchestratorError,
     TaskState,
 )
-from ultron.orchestrator.providers import (
-    ModelRegistry,
-    ProviderUnavailable,
-    ZeroSpendPolicy,
-)
+from ultron.orchestrator.notifications import ensure_terminal_notification
+from ultron.orchestrator.providers import ModelRegistry, ZeroSpendPolicy
 from ultron.orchestrator.roles import REVIEWER, system_prompt
-from ultron.orchestrator.runtime import CancellationToken, RuntimeRequest
+from ultron.orchestrator.runtime import CancellationToken
+from ultron.orchestrator.sessions import SessionRunner
 from ultron.orchestrator.supervisor import parse_review
 
 logger = logging.getLogger(__name__)
@@ -133,8 +131,10 @@ class Reviewer:
                 patch,
                 "",
                 "Review this change against the goal and criteria. Look for a "
-                "counterexample that breaks accepted behavior. Return the review "
-                "JSON object only.",
+                "counterexample that breaks accepted behavior. The diff and test "
+                "evidence above are the complete record: do not call any tools, "
+                "open files or run commands. Reply in this single message with "
+                "the review JSON object only.",
             ]
         )[: self.max_prompt_chars]
 
@@ -147,62 +147,35 @@ class Reviewer:
         change_summary: str = "",
         token: CancellationToken | None = None,
     ) -> ReviewOutcome:
-        from ultron.orchestrator.providers import select_model
-
-        entry = select_model(self.registry, self.policy, REVIEWER)
-        self.policy.authorize(entry, purpose="reviewer.review")
-        if self.runtime_factory is None:
-            raise ProviderUnavailable("no reviewer runtime is configured")
-        runtime = self.runtime_factory(REVIEWER, entry, mission.workspace_id)
-        if runtime is None or not runtime.available():
-            raise ProviderUnavailable(
-                f"the {entry.provider} runtime is not reachable for review"
-            )
-        session = self.store.create_session(
-            role=REVIEWER,
-            mission_id=mission.mission_id,
-            runtime=runtime.name,
-            provider=entry.provider,
-            model=entry.model,
+        # SessionRunner gives the reviewer the same model rotation and
+        # availability marking as every other role: when one free model hits
+        # its usage limit, the next eligible model reviews the same diff.
+        runner = SessionRunner(
+            self.store,
+            self.registry,
+            self.policy,
+            runtime_factory=self.runtime_factory,
+            default_timeout=self.session_timeout,
         )
-        self.store.update_session(session.session_id, state="active")
-        request = RuntimeRequest(
-            role=REVIEWER,
+        run = runner.run(
+            REVIEWER,
             prompt=self._prompt(mission, diff, evidence, change_summary),
-            system_prompt=system_prompt(REVIEWER),
+            system=system_prompt(REVIEWER),
             mission_id=mission.mission_id,
             conversation_id=mission.conversation_id,
-            provider=entry.provider,
-            model=entry.model,
+            workspace=mission.workspace_id,
+            token=token,
+            purpose="reviewer.review",
             timeout=self.session_timeout,
+            max_models=0,
         )
-        try:
-            external_id = runtime.start_session(request)
-            request.session_id = external_id
-            self.store.update_session(
-                session.session_id, external_id=external_id, state="active"
-            )
-            result = runtime.run(request, token=token)
-        except Exception as exc:  # noqa: BLE001 - reported, never a pass
-            self.store.update_session(
-                session.session_id, state="failed", error=str(exc)[:2000]
-            )
-            raise ProviderUnavailable(f"the review session failed: {exc}") from exc
-        if not result.ok:
-            self.store.update_session(
-                session.session_id,
-                state="failed",
-                error=(result.error or "no reply")[:2000],
-            )
-            raise ProviderUnavailable(result.error or "the reviewer returned no reply")
-        parsed = parse_review(result.text)
-        self.store.update_session(session.session_id, state="completed")
+        parsed = parse_review(run.text)
         return ReviewOutcome(
             verdict=str(parsed["verdict"]),
             findings=list(parsed["findings"]),
             summary=str(parsed["summary"]),
-            model=entry.label,
-            session_id=session.session_id,
+            model=run.model,
+            session_id=run.session_id,
         )
 
 
@@ -319,6 +292,7 @@ def accept(
             "revision": result["integration_revision"],
         },
     )
+    ensure_terminal_notification(store, mission.mission_id)
     return accepted
 
 

@@ -307,6 +307,7 @@ def test_restricted_tools_hide_risky_groups(monkeypatch):
         "find_files",
         "open_file",
         "move_file",
+        "create_file",
         "power",
         "bugbounty_scope",
         "calendar_events",
@@ -325,6 +326,77 @@ def test_tool_group_can_be_enabled(monkeypatch):
     names = {t["function"]["name"] for t in ultron_brain._tools()}
     assert {"check_email", "draft_email"} <= names
     assert "browser_open" not in names
+
+
+def test_files_group_creates_a_text_file(tmp_path, monkeypatch):
+    downloads = tmp_path / "Downloads"
+    downloads.mkdir()
+    monkeypatch.setattr(assistant_tools, "_HOME", tmp_path)
+    monkeypatch.setenv("ULTRON_TOOLS_ALLOWED", "files")
+    names = {t["function"]["name"] for t in ultron_brain._tools()}
+    assert {"create_file", "find_files", "open_file", "move_file"} <= names
+    assert ultron_policy.allowed("create_file") is True
+    said = (
+        "create a new text document in my downloads folder that has one word "
+        "from each letter of the alphabet. name this file test.txt, and report "
+        "back to me when you are finished."
+    )
+    out = assistant_tools.run(
+        "create_file",
+        {
+            "folder": "Downloads",
+            "name": "test.txt",
+            "content": "apple\nbat\ncylinder\n",
+        },
+        said,
+    )
+    assert "Created Downloads/test.txt" in out
+    target = downloads / "test.txt"
+    assert target.read_text(encoding="utf-8") == "apple\nbat\ncylinder\n"
+    again = assistant_tools.run(
+        "create_file",
+        {"folder": "Downloads", "name": "test.txt", "content": "replace"},
+        said,
+    )
+    assert "already exists" in again
+    assert target.read_text(encoding="utf-8") == "apple\nbat\ncylinder\n"
+
+
+def test_create_file_gates_and_path_rules(tmp_path, monkeypatch):
+    downloads = tmp_path / "Downloads"
+    downloads.mkdir()
+    monkeypatch.setattr(assistant_tools, "_HOME", tmp_path)
+    out = assistant_tools.run(
+        "create_file",
+        {"folder": "Downloads", "name": "notes.txt", "content": "x"},
+        "what is the weather",
+    )
+    assert out.startswith("Only create files")
+    assert not (downloads / "notes.txt").exists()
+    said = "create a file notes.txt in my downloads folder"
+    rejected = [
+        {"folder": "Downloads", "name": "../escape.txt", "content": "x"},
+        {"folder": "Other", "name": "notes.txt", "content": "x"},
+        {"folder": "Downloads", "name": "run.sh", "content": "echo hi"},
+        {"folder": "Downloads", "name": "run.bat", "content": "echo hi"},
+        {"folder": "Downloads", "name": "page.html", "content": "<p>x</p>"},
+        {"folder": "Downloads", "name": ".env", "content": "SECRET=1"},
+        {"folder": "Downloads", "name": "README", "content": "x"},
+        {"path": "C:/Users/YourUsername/Downloads/notes.txt", "content": "x"},
+        {"folder": "Downloads", "name": "notes.txt"},
+    ]
+    for args in rejected:
+        result = assistant_tools.run("create_file", args, said)
+        assert "Created" not in result, (args, result)
+    assert not (tmp_path / "escape.txt").exists()
+    assert not list(downloads.iterdir())
+    ok = assistant_tools.run(
+        "create_file",
+        {"folder": "Downloads", "name": "notes.txt", "content": "hello"},
+        "notes.txt in Downloads, please create it.",
+    )
+    assert "Created Downloads/notes.txt" in ok
+    assert (downloads / "notes.txt").read_text(encoding="utf-8") == "hello"
 
 
 def test_open_level_allows_everything(monkeypatch):
@@ -430,6 +502,14 @@ def test_ollama_messages_keep_tool_results_and_calls():
     converted = ultron_provider.to_ollama_messages(messages)
     assert converted[0]["tool_calls"][0]["function"]["arguments"] == {}
     assert converted[1]["tool_name"] == "recall"
+
+
+def test_every_brain_tool_is_in_a_policy_group():
+    names = {t["function"]["name"] for t in ultron_brain.TOOLS}
+    for module in ultron_brain._modules():
+        names |= {t["function"]["name"] for t in module.TOOLS}
+    assert names <= set(ultron_policy.TOOL_GROUP)
+    assert ultron_policy.TOOL_GROUP["create_file"] == "files"
 
 
 def test_status_does_not_touch_cloud_in_local_mode(monkeypatch):

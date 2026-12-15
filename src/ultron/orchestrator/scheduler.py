@@ -38,6 +38,7 @@ from ultron.orchestrator.models import (
     TaskState,
     new_id,
 )
+from ultron.orchestrator.notifications import ensure_terminal_notification
 from ultron.orchestrator.permissions import Permission
 from ultron.orchestrator.proposals import Proposal, ProposalOperation
 from ultron.orchestrator.providers import ProviderUnavailable
@@ -560,6 +561,7 @@ class MissionScheduler:
             self.store.transition_mission(
                 mission.mission_id, MissionState.FAILED, reason=str(exc)[:2000]
             )
+            self._notify_terminal(mission.mission_id)
             return JobResult(status="failed", detail=str(exc))
         proposal: Proposal = result.proposal
         if proposal.operation is not ProposalOperation.CREATE_MISSION:
@@ -568,6 +570,7 @@ class MissionScheduler:
                 MissionState.FAILED,
                 reason="the planning reply did not propose a mission plan",
             )
+            self._notify_terminal(mission.mission_id)
             return JobResult(
                 status="failed", detail="planning reply was not a mission plan"
             )
@@ -625,6 +628,7 @@ class MissionScheduler:
                 MissionState.FAILED,
                 reason=str(exc)[:2000],
             )
+            self._notify_terminal(mission.mission_id)
             return JobResult(status="failed", detail=str(exc))
         history = list(mission.metadata.get("workspaces") or [])
         history.append(info.to_dict())
@@ -879,6 +883,14 @@ class MissionScheduler:
             status="submitted", detail=change_id, mission_id=mission.mission_id
         )
 
+    def _notify_terminal(self, mission_id: str) -> None:
+        try:
+            ensure_terminal_notification(self.store, mission_id)
+        except Exception:  # noqa: BLE001 - a notice never kills a job
+            logger.exception(
+                "could not publish completion notification for %s", mission_id
+            )
+
     def _fail_mission(self, mission: Mission, reason: str) -> JobResult:
         try:
             self.store.transition_mission(
@@ -894,6 +906,7 @@ class MissionScheduler:
             mission_id=mission.mission_id,
             message=reason[:2000],
         )
+        self._notify_terminal(mission.mission_id)
         return JobResult(status="failed", detail=reason, mission_id=mission.mission_id)
 
     # -- integration ----------------------------------------------------
@@ -1105,6 +1118,7 @@ class MissionScheduler:
                 MissionState.REJECTED,
                 reason=record.reason or f"the change was {status.value}",
             )
+            self._notify_terminal(mission.mission_id)
             return JobResult(status=status.value, detail=change_id)
         if status is ChangeStatus.FAILED:
             return self._fail_mission(
@@ -1114,6 +1128,7 @@ class MissionScheduler:
             self.store.transition_mission(
                 mission.mission_id, MissionState.CANCELLED, reason="change cancelled"
             )
+            self._notify_terminal(mission.mission_id)
             return JobResult(status="cancelled", detail=change_id)
         return JobResult(
             status="waiting", detail=status.value, requeue_in=INTEGRATION_POLL
@@ -1209,6 +1224,7 @@ class MissionScheduler:
             MissionState.REJECTED,
             reason=review.summary or "the reviewer escalated the change",
         )
+        self._notify_terminal(mission.mission_id)
         return JobResult(
             status="escalated", detail=review.summary, mission_id=mission.mission_id
         )
@@ -1279,6 +1295,7 @@ class MissionScheduler:
                 reason="the reviewer still requires changes after "
                 f"{revisions} revision(s): {findings[:800]}",
             )
+            self._notify_terminal(mission.mission_id)
             return JobResult(
                 status="rejected",
                 detail="review revision limit reached",

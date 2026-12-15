@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import logging
-import os
 import tempfile
 import threading
 import time
@@ -15,6 +14,11 @@ from ultron.orchestrator.cim_adapter import ProjectRepositories, build_cim
 from ultron.orchestrator.commands import CommandService
 from ultron.orchestrator.config import OrchestratorConfig
 from ultron.orchestrator.conversations import ConversationManager
+from ultron.orchestrator.local_interpretation import LocalInterpreter
+from ultron.orchestrator.local_provider import (
+    LocalModelProvider,
+    build_local_provider,
+)
 from ultron.orchestrator.missions import MissionService
 from ultron.orchestrator.models import OrchestratorError
 from ultron.orchestrator.permissions import PermissionPolicy
@@ -25,7 +29,12 @@ from ultron.orchestrator.providers import (
     ZeroSpendPolicy,
 )
 from ultron.orchestrator.review import Reviewer
-from ultron.orchestrator.runtime import AgentRuntime, FakeRuntime, OpenCodeRuntime
+from ultron.orchestrator.runtime import (
+    AgentRuntime,
+    FakeRuntime,
+    OpenCodeRuntime,
+    resolve_opencode_password,
+)
 from ultron.orchestrator.scheduler import MissionScheduler
 from ultron.orchestrator.sessions import SessionRunner
 from ultron.orchestrator.speech import SpeechIO, SpeechUnavailable
@@ -39,15 +48,14 @@ RuntimeFactory = Callable[[str, ModelEntry, str], AgentRuntime | None]
 
 
 def opencode_factory(config: OrchestratorConfig) -> RuntimeFactory:
-    password = os.environ.get("OPENCODE_SERVER_PASSWORD", "")
-
     def factory(role: str, entry: ModelEntry, workspace: str) -> AgentRuntime | None:
         # A fresh runtime per call keeps one workspace per session. When the
         # server is managed by OpenUltron, base_url stays empty so the adapter
-        # starts `opencode serve` inside that workspace.
+        # starts `opencode serve` inside that workspace. Otherwise an empty
+        # base_url lets the adapter discover the running OpenCode service.
         return OpenCodeRuntime(
             "" if config.opencode_start_server else config.opencode_base_url,
-            password=password,
+            password=resolve_opencode_password(),
             command=config.opencode_command,
             workspace=workspace,
             start_server=config.opencode_start_server,
@@ -87,6 +95,8 @@ class Orchestrator:
         cim: Any = None,
         projects: ProjectRepositories | None = None,
         workspaces: WorkspaceManager | None = None,
+        local_provider: LocalModelProvider | None = None,
+        local_interpreter: LocalInterpreter | None = None,
         start: bool = False,
     ) -> None:
         config.validate()
@@ -137,6 +147,23 @@ class Orchestrator:
             config=config,
         )
         self.applier = ProposalApplier(self.store, config)
+        provider = (
+            local_provider
+            if local_provider is not None
+            else build_local_provider(config)
+        )
+        if local_interpreter is not None:
+            self.local_interpreter = local_interpreter
+        elif provider is not None:
+            self.local_interpreter = LocalInterpreter(
+                self.store,
+                config,
+                provider=provider,
+                applier=self.applier,
+            )
+        else:
+            self.local_interpreter = None
+        self.local_provider = provider
         self.permissions = PermissionPolicy()
         self.speech = SpeechIO(config=config)
         self.missions = MissionService(self.store, config)
@@ -153,6 +180,7 @@ class Orchestrator:
             supervisor=self.supervisor,
             applier=self.applier,
             commands=self.commands,
+            local_interpreter=self.local_interpreter,
         )
         self.scheduler = MissionScheduler(
             store=self.store,
@@ -206,6 +234,11 @@ class Orchestrator:
 
     def close(self) -> None:
         self.stop()
+        if self.local_provider is not None:
+            try:
+                self.local_provider.close()
+            except Exception:  # noqa: BLE001 - shutdown is best effort
+                logger.debug("local provider close failed", exc_info=True)
         cim_store = getattr(self.cim, "store", None)
         if cim_store is not None:
             cim_store.close()
@@ -228,9 +261,14 @@ class Orchestrator:
         message_id: str | None = None,
         wait: bool = False,
         timeout: float = 120.0,
+        source: str = "",
     ) -> dict[str, Any]:
         result = self.conversations.submit(
-            conversation_id, text, modality=modality, message_id=message_id or None
+            conversation_id,
+            text,
+            modality=modality,
+            message_id=message_id or None,
+            source=source,
         )
         if wait and result.queued:
             deadline = time.monotonic() + timeout
@@ -369,6 +407,9 @@ class Orchestrator:
         mission = self.missions.get(mission_id)
         return {
             "mission": mission.to_dict(),
+            "notifications": self.store.list_notifications(
+                mission_id=mission_id, limit=20
+            ),
             "tasks": [
                 task.to_dict()
                 for task in self.store.list_tasks(mission_id=mission_id, limit=200)
@@ -399,6 +440,7 @@ class Orchestrator:
         for mission in missions:
             by_state[mission.state] = by_state.get(mission.state, 0) + 1
         changes = self.store.list_changes(limit=200)
+        counts = self.store.counts()
         cim_status: dict[str, Any] = {}
         for project_id in self.projects.keys():
             try:
@@ -410,7 +452,11 @@ class Orchestrator:
             "uptime_seconds": max(0.0, time.time() - self.started_at),
             "config": self.config.to_public_dict(),
             "runtime": self.config.runtime,
-            "counts": self.store.counts(),
+            "counts": counts,
+            "notifications": {
+                "unread": self.store.unread_notification_count(),
+                "total": counts.get("notifications", 0),
+            },
             "missions_by_state": by_state,
             "changes_by_status": _count_by(changes, "status"),
             "lanes": lanes,
@@ -418,11 +464,27 @@ class Orchestrator:
             "zero_spend": self.policy.status(),
             "projects": self.projects.keys(),
             "speech": self.speech.status(),
+            "local_interpretation": self.local_interpretation_status(),
             "permissions": self.permissions.describe(),
             "cim": cim_status,
             "recovery": self.recovery_report,
             "schema_version": self.store.schema_version(),
         }
+
+    def local_interpretation_status(self, *, probe: bool = False) -> dict[str, Any]:
+        if self.local_interpreter is None:
+            return {
+                "enabled": False,
+                "provider": getattr(self.config, "local_provider", "none"),
+                "model": getattr(self.config, "local_model", ""),
+                "base_url": getattr(self.config, "magnitude_base_url", ""),
+            }
+        status = self.local_interpreter.status(probe=probe)
+        if not status.get("prompt_path"):
+            status["prompt_path"] = str(
+                getattr(self.local_interpreter, "prompt_path", "") or ""
+            )
+        return status
 
     def audit(self, **filters: Any) -> list[dict[str, Any]]:
         return self.store.list_audit(**filters)
@@ -499,6 +561,11 @@ def reset_orchestrator() -> None:
             instance.stop(timeout=5.0)
         except Exception:  # noqa: BLE001 - shutdown is best effort
             logger.debug("orchestrator shutdown failed", exc_info=True)
+        try:
+            if instance.local_provider is not None:
+                instance.local_provider.close()
+        except Exception:  # noqa: BLE001 - shutdown is best effort
+            logger.debug("local provider shutdown failed", exc_info=True)
         instance.store.close()
 
 

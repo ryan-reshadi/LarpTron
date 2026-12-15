@@ -103,16 +103,19 @@ class SessionRunner:
         purpose: str = "",
         metadata: Mapping[str, Any] | None = None,
         timeout: float | None = None,
-        max_models: int = 2,
+        max_models: int = 0,
     ) -> RoleRun:
-        """Run one role, rotating to the next eligible free model on failure."""
+        """Run one role, rotating across eligible free models on failure.
+
+        ``max_models`` caps the rotation when positive; zero tries every
+        eligible model, so one model's quota never blocks the role.
+        """
         if model is not None:
             candidates = [model]
         else:
             needs = capability_requirements(role)
-            candidates = self.registry.eligible(policy=self.policy, **needs)[
-                : max(1, max_models)
-            ]
+            eligible = self.registry.eligible(policy=self.policy, **needs)
+            candidates = eligible if max_models <= 0 else eligible[:max_models]
             if not candidates:
                 # Same error path as before: explains why nothing is eligible.
                 select_model(self.registry, self.policy, role)
@@ -165,6 +168,47 @@ class SessionRunner:
     ) -> RoleRun:
         self.policy.authorize(entry, purpose=purpose or f"{role}.reasoning")
         runtime = self.runtime_for(role, entry, workspace)
+        try:
+            return self._run_attempt(
+                runtime,
+                role,
+                entry,
+                prompt=prompt,
+                system=system,
+                mission_id=mission_id,
+                conversation_id=conversation_id,
+                workspace=workspace,
+                token=token,
+                metadata=metadata,
+                timeout=timeout,
+            )
+        finally:
+            self._close_runtime(runtime)
+
+    @staticmethod
+    def _close_runtime(runtime: Any) -> None:
+        close = getattr(runtime, "close", None)
+        if callable(close):
+            try:
+                close()
+            except Exception:  # noqa: BLE001 - closing never hides the outcome
+                logger.debug("could not close the runtime", exc_info=True)
+
+    def _run_attempt(
+        self,
+        runtime: AgentRuntime,
+        role: str,
+        entry: ModelEntry,
+        *,
+        prompt: str,
+        system: str = "",
+        mission_id: str = "",
+        conversation_id: str = "",
+        workspace: str = "",
+        token: CancellationToken | None = None,
+        metadata: Mapping[str, Any] | None = None,
+        timeout: float | None = None,
+    ) -> RoleRun:
         session = self.store.create_session(
             role=role,
             mission_id=mission_id,
@@ -237,12 +281,24 @@ class SessionRunner:
             raise ProviderUnavailable(f"the {role} session failed: {exc}") from exc
         if not result.ok:
             error = result.error or "the model returned no usable reply"
+            if (token is not None and token.cancelled) or error == "cancelled":
+                self.store.update_session(
+                    session.session_id, state=SessionState.CANCELLED.value
+                )
+                raise Cancelled(error or "the mission was cancelled")
             self.store.update_session(
                 session.session_id,
                 state=SessionState.FAILED.value,
                 error=error[:2000],
             )
-            self.registry.mark_unavailable(entry, error)
+            retry_after = float(getattr(result, "retry_after_seconds", 0.0) or 0.0)
+            self.registry.mark_unavailable(
+                entry,
+                error,
+                retry_after_seconds=min(retry_after, 86400.0)
+                if retry_after > 0
+                else 60.0,
+            )
             raise ProviderUnavailable(error)
         self.store.update_session(
             session.session_id,

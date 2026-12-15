@@ -26,6 +26,32 @@ from ultron.orchestrator.context import (
     resolve_reference,
 )
 from ultron.orchestrator.conversations import ConversationManager, SubmissionResult
+from ultron.orchestrator.local_context import (
+    LocalConversationState,
+    build_local_context,
+)
+from ultron.orchestrator.local_interpretation import (
+    LocalInterpretationOutcome,
+    LocalInterpreter,
+    render_interpretation_prompt,
+)
+from ultron.orchestrator.local_provider import (
+    CancelToken,
+    LocalCompletion,
+    LocalModelError,
+    LocalModelProvider,
+    MagnitudeProvider,
+    build_local_provider,
+)
+from ultron.orchestrator.local_schema import (
+    ALLOWED_DOMAIN_SCHEMA,
+    Interpretation,
+    InvalidModelOutput,
+    ValidationFailed,
+    load_prompt_template,
+    parse_interpretation,
+    parse_strict_json,
+)
 from ultron.orchestrator.missions import MissionService
 from ultron.orchestrator.models import (
     ChangeState,
@@ -49,6 +75,14 @@ from ultron.orchestrator.models import (
     StaleVersion,
     Task,
     TaskState,
+)
+from ultron.orchestrator.notifications import (
+    background_acknowledgement,
+    build_completion_packet,
+    ensure_terminal_notification,
+    reconcile_notifications,
+    resolve_background_followup,
+    resolve_completion_followup,
 )
 from ultron.orchestrator.permissions import (
     Decision,
@@ -107,9 +141,27 @@ from ultron.orchestrator.workspace import (
 
 __all__ = [
     "AcceptanceCheck",
+    "ALLOWED_DOMAIN_SCHEMA",
     "AgentRuntime",
     "ApplyResult",
+    "CancelToken",
     "CancellationToken",
+    "Interpretation",
+    "InvalidModelOutput",
+    "LocalCompletion",
+    "LocalConversationState",
+    "LocalInterpretationOutcome",
+    "LocalInterpreter",
+    "LocalModelError",
+    "LocalModelProvider",
+    "MagnitudeProvider",
+    "ValidationFailed",
+    "build_local_context",
+    "build_local_provider",
+    "load_prompt_template",
+    "parse_interpretation",
+    "parse_strict_json",
+    "render_interpretation_prompt",
     "ChangeState",
     "Command",
     "CommandOutcome",
@@ -178,8 +230,14 @@ __all__ = [
     "accept",
     "acceptance_checks",
     "build_cim",
+    "background_acknowledgement",
+    "build_completion_packet",
     "build_context",
+    "ensure_terminal_notification",
     "extract_json",
+    "reconcile_notifications",
+    "resolve_background_followup",
+    "resolve_completion_followup",
     "get_orchestrator",
     "parse_command",
     "parse_proposal",

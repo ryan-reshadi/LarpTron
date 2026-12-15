@@ -525,6 +525,152 @@ class TestModelRotation:
         events = [item["event_type"] for item in store.list_audit(limit=50)]
         assert "model_rotated" in events
 
+    def test_a_failed_reviewer_rotates_to_the_next_free_model(
+        self, store: OrchestratorStore, tmp_path: Path
+    ) -> None:
+        from ultron.orchestrator.review import Reviewer
+        from ultron.orchestrator.runtime import RuntimeResult
+
+        config = OrchestratorConfig(
+            db_path=str(tmp_path / "rot-review.db"),
+            workspace_root=str(tmp_path / "ws"),
+            project_root=str(tmp_path),
+            runtime="fake",
+        )
+        policy = ZeroSpendPolicy(config, store)
+        limited = ModelEntry(
+            provider="opencode",
+            model="limited",
+            cost_class=COST_FREE,
+            tools=True,
+            context_size=100000,
+        )
+        healthy = ModelEntry(
+            provider="opencode",
+            model="healthy",
+            cost_class=COST_FREE,
+            tools=True,
+            context_size=100000,
+        )
+        registry = ModelRegistry([limited, healthy], store=store)
+        seen: list[str] = []
+        closed: list[str] = []
+
+        class ReviewRuntime:
+            name = "fake"
+
+            def __init__(self, model: str) -> None:
+                self.model = model
+
+            def available(self) -> bool:
+                return True
+
+            def start_session(self, request) -> str:
+                return f"ext-{self.model}"
+
+            def run(self, request, token=None, on_event=None) -> RuntimeResult:
+                seen.append(self.model)
+                if self.model == "limited":
+                    return RuntimeResult(
+                        ok=False,
+                        error="free usage limit reached",
+                        retry_after_seconds=3600.0,
+                    )
+                return RuntimeResult(
+                    ok=True,
+                    text='{"verdict":"pass","findings":[],"summary":"ok"}',
+                )
+
+            def cancel(self, external_id: str) -> bool:
+                return True
+
+            def close(self) -> None:
+                closed.append(self.model)
+
+        reviewer = Reviewer(
+            store,
+            registry,
+            policy,
+            runtime_factory=lambda role, entry, workspace: ReviewRuntime(entry.model),
+        )
+        mission = store.create_mission(
+            goal="Add a greeting", acceptance_criteria=["greet.txt exists"]
+        )
+        outcome = reviewer.review(mission=mission, diff="+hi", evidence=[])
+        assert outcome.verdict == "pass"
+        assert outcome.model == "opencode/healthy"
+        assert seen == ["limited", "healthy"]
+        assert closed == ["limited", "healthy"]
+        assert registry.is_available(healthy) is True
+        assert registry.is_available(limited) is False
+        now = time.time()
+        assert registry.is_available(limited, now=now + 600) is False
+        assert registry.is_available(limited, now=now + 4000) is True
+        events = [item["event_type"] for item in store.list_audit(limit=50)]
+        assert "model_rotated" in events
+
+    def test_a_cancelled_turn_is_not_rotated_or_marked_unavailable(
+        self, store: OrchestratorStore, tmp_path: Path
+    ) -> None:
+        from ultron.orchestrator.runtime import (
+            CancellationToken,
+            Cancelled,
+            RuntimeResult,
+        )
+        from ultron.orchestrator.sessions import SessionRunner
+
+        config = OrchestratorConfig(
+            db_path=str(tmp_path / "cancel.db"),
+            workspace_root=str(tmp_path / "ws"),
+            project_root=str(tmp_path),
+            runtime="fake",
+        )
+        policy = ZeroSpendPolicy(config, store)
+        first = ModelEntry(
+            provider="opencode", model="first", cost_class=COST_FREE, tools=True
+        )
+        second = ModelEntry(
+            provider="opencode", model="second", cost_class=COST_FREE, tools=True
+        )
+        registry = ModelRegistry([first, second], store=store)
+        seen: list[str] = []
+
+        class CancellingRuntime:
+            name = "fake"
+
+            def __init__(self, model: str) -> None:
+                self.model = model
+
+            def available(self) -> bool:
+                return True
+
+            def start_session(self, request) -> str:
+                return f"ext-{self.model}"
+
+            def run(self, request, token=None, on_event=None) -> RuntimeResult:
+                seen.append(self.model)
+                return RuntimeResult(ok=False, error="cancelled")
+
+            def cancel(self, external_id: str) -> bool:
+                return True
+
+        runner = SessionRunner(
+            store,
+            registry,
+            policy,
+            runtime_factory=lambda role, entry, workspace: CancellingRuntime(
+                entry.model
+            ),
+        )
+        token = CancellationToken()
+        token.cancel()
+        with pytest.raises(Cancelled):
+            runner.run("reviewer", prompt="review this", token=token)
+        assert seen == ["first"]
+        assert registry.is_available(first) is True
+        events = [item["event_type"] for item in store.list_audit(limit=50)]
+        assert "model_rotated" not in events
+
 
 class TestWorkspaces:
     def test_a_project_inside_the_root_is_accepted(self, tmp_path: Path) -> None:
@@ -560,6 +706,29 @@ class TestWorkspaces:
         assert "new.txt" in patch and patch.endswith("\n")
         assert manager.remove(info.path, str(project.path), force=True) is True
         assert Path(info.path).exists() is False
+
+    def test_test_run_artifacts_are_not_part_of_a_change(
+        self, tmp_path: Path
+    ) -> None:
+        project = Project(tmp_path / "app")
+        manager = WorkspaceManager(str(tmp_path / "ws"))
+        info = manager.create("mission-artifacts", str(project.path))
+        workspace = Path(info.path)
+        (workspace / "greet.txt").write_text("hi\n", encoding="utf-8")
+        (workspace / "__pycache__").mkdir()
+        (workspace / "__pycache__" / "test_greet.cpython-311-pytest.pyc").write_bytes(
+            b"\x00\x01\xffbinary"
+        )
+        (workspace / ".pytest_cache").mkdir()
+        (workspace / ".pytest_cache" / "README.md").write_text(
+            "cache\n", encoding="utf-8"
+        )
+        assert manager.changed_files(info.path, info.base_revision) == ["greet.txt"]
+        patch = manager.diff(info.path, info.base_revision)
+        assert "greet.txt" in patch
+        assert "__pycache__" not in patch
+        assert ".pytest_cache" not in patch
+        assert manager.remove(info.path, str(project.path), force=True) is True
 
     def test_a_dirty_workspace_is_kept(self, tmp_path: Path) -> None:
         project = Project(tmp_path / "app")

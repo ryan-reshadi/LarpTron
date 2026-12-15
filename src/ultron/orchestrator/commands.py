@@ -321,6 +321,9 @@ class CommandService:
             mission_id=mission.mission_id,
             message="cancelled by command",
         )
+        from ultron.orchestrator.notifications import ensure_terminal_notification
+
+        ensure_terminal_notification(self.store, mission.mission_id)
         return CommandOutcome(
             text=f"Cancelled {mission.mission_id}.",
             mission_id=updated.mission_id,

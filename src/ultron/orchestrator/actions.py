@@ -24,6 +24,7 @@ from ultron.orchestrator.models import (
     TaskState,
     new_id,
 )
+from ultron.orchestrator.notifications import background_acknowledgement
 from ultron.orchestrator.proposals import Proposal, parse_iso
 
 
@@ -361,6 +362,8 @@ class ProposalApplier:
                 "\nThis mission needs your approval before it starts: "
                 f"POST /v1/missions/{mission.mission_id}/approve"
             )
+        else:
+            reply += "\n" + background_acknowledgement(mission)
         return ApplyResult(
             reply=reply,
             mission_id=mission.mission_id,

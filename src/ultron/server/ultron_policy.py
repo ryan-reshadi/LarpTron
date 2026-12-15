@@ -47,7 +47,7 @@ GROUP_TOOLS: dict[str, set[str]] = {
     "calendar": {"calendar_events", "add_calendar_event"},
     "app_usage": {"app_usage"},
     "email": {"check_email", "draft_email", "morning_brief"},
-    "files": {"find_files", "open_file", "move_file"},
+    "files": {"find_files", "open_file", "move_file", "create_file"},
     "clipboard": {"read_clipboard"},
     "screen": {"read_screen"},
     "power": {"power"},
