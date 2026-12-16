@@ -1,7 +1,8 @@
 """Find observations through the World Bank's published country and indicator indexes.
 
 Look up the requested country and period in the publisher's API. Its bulk CSV
-distribution supplies the same series when the record endpoint times out.
+distribution supplies the same series when the record endpoint times out or
+returns a retryable publisher error.
 """
 
 import csv
@@ -100,10 +101,8 @@ def _observation_rows(url, code, indicator, year, deadline):
             return payload[1], None
         return [], None
     except httpx.HTTPStatusError as exc:
-        if (
-            exc.response.status_code not in (502, 503, 504)
-            or "retry-after" in exc.response.headers
-        ):
+        status = exc.response.status_code
+        if status != 429 and status < 500:
             raise
     except (TimeoutError, httpx.TransportError):
         pass
@@ -121,7 +120,13 @@ def _observation_rows(url, code, indicator, year, deadline):
     raw = record.get(period)
     if not raw:
         return [], None
-    value = int(raw) if re.fullmatch(r"-?\d+", raw) else float(raw)
+    try:
+        text = str(raw).strip()
+        if not text:
+            return [], None
+        value = int(text) if re.fullmatch(r"-?\d+", text) else float(text)
+    except (TypeError, ValueError):
+        return [], None
     if not math.isfinite(value):
         return [], None
     row = {

@@ -1,10 +1,12 @@
 """Generated numerical questions. Every observation comes from the test source."""
 
+import importlib.util
 import io
 import json
 import random
 import time
 import zipfile
+from pathlib import Path
 
 import httpx
 import pytest
@@ -71,19 +73,24 @@ def test_date_in_search_result_is_not_a_measurement():
     assert question_evidence.answers_measure(q, "On 2022-05-02 it reached 18.8 °C.")
 
 
-def test_world_bank_timeout_uses_publisher_csv_for_the_exact_series(monkeypatch):
+def _world_bank_csv_zip(first="25", second="91"):
     content = io.BytesIO()
     with zipfile.ZipFile(content, "w") as bundle:
         bundle.writestr(
             "API_example.csv",
             "Data Source,World Development Indicators\n\n"
             "Country Name,Country Code,Indicator Name,Indicator Code,2013,2014\n"
-            "Example,ABC,Sample size,EX.SIZE,25,91\n",
+            f"Example,ABC,Sample size,EX.SIZE,{first},{second}\n",
         )
+    return content.getvalue()
+
+
+def test_world_bank_timeout_uses_publisher_csv_for_the_exact_series(monkeypatch):
+    content = _world_bank_csv_zip()
 
     def get(url, **kwargs):
         return httpx.Response(
-            200, content=content.getvalue(), request=httpx.Request("GET", url)
+            200, content=content, request=httpx.Request("GET", url)
         )
 
     def archive(url, deadline, *, loader=None):
@@ -104,6 +111,199 @@ def test_world_bank_timeout_uses_publisher_csv_for_the_exact_series(monkeypatch)
         )[0]
         == []
     )
+
+
+@pytest.mark.parametrize(
+    "status,headers",
+    [
+        (429, {}),
+        (500, {}),
+        (502, {}),
+        (503, {}),
+        (503, {"Retry-After": "60"}),
+        (504, {}),
+    ],
+)
+def test_world_bank_retryable_status_uses_publisher_csv(
+    monkeypatch, status, headers
+):
+    content = _world_bank_csv_zip()
+    bulk_calls = []
+
+    def archive(url, deadline, *, loader=None):
+        if loader:
+            bulk_calls.append(url)
+            return loader(url, deadline)
+        request = httpx.Request("GET", url)
+        raise httpx.HTTPStatusError(
+            "publisher error",
+            request=request,
+            response=httpx.Response(status, headers=headers, request=request),
+        )
+
+    monkeypatch.setattr(indicator_catalog, "archive", archive)
+    monkeypatch.setattr(
+        indicator_catalog.httpx,
+        "get",
+        lambda url, **kwargs: httpx.Response(
+            200, content=content, request=httpx.Request("GET", url)
+        ),
+    )
+    rows, source = indicator_catalog._observation_rows(
+        "https://example.org", "ABC", "EX.SIZE", "2013", time.monotonic() + 2
+    )
+    expected = (
+        "https://api.worldbank.org/v2/en/indicator/EX.SIZE?downloadformat=csv"
+    )
+    assert rows[0]["value"] == 25
+    assert source == expected and bulk_calls == [expected]
+
+
+@pytest.mark.parametrize("raw", ["..", "not-a-number", "nan", ""])
+def test_world_bank_non_numeric_csv_cell_returns_no_row(monkeypatch, raw):
+    content = _world_bank_csv_zip(raw, "91")
+
+    def archive(url, deadline, *, loader=None):
+        if loader:
+            return loader(url, deadline)
+        raise httpx.ReadTimeout("publisher timed out")
+
+    monkeypatch.setattr(indicator_catalog, "archive", archive)
+    monkeypatch.setattr(
+        indicator_catalog.httpx,
+        "get",
+        lambda url, **kwargs: httpx.Response(
+            200, content=content, request=httpx.Request("GET", url)
+        ),
+    )
+    assert (
+        indicator_catalog._observation_rows(
+            "https://example.org", "ABC", "EX.SIZE", "2013", time.monotonic() + 2
+        )
+        == ([], None)
+    )
+
+
+def test_world_bank_observations_fall_back_to_cached_csv(monkeypatch):
+    indexes = {
+        "country": [("WLD", "World"), ("ABC", "Example")],
+        "indicator": [("EX.SIZE", "Sample size (items)")],
+    }
+    monkeypatch.setattr(indicator_catalog, "_index", indexes.__getitem__)
+    monkeypatch.setattr(public_observations, "_ARCHIVES", {})
+
+    def fail_fetch(url, deadline):
+        raise httpx.ReadTimeout("publisher timed out")
+
+    monkeypatch.setattr(public_observations, "fetch_observation", fail_fetch)
+    zip_calls = []
+
+    def get(url, **kwargs):
+        zip_calls.append(url)
+        return httpx.Response(
+            200,
+            content=_world_bank_csv_zip(),
+            request=httpx.Request("GET", url),
+        )
+
+    monkeypatch.setattr(indicator_catalog.httpx, "get", get)
+    for year, value in (("2013", 25), ("2014", 91)):
+        rows = indicator_catalog.observations(
+            f"What was the World Bank sample size of Example in {year}?",
+            None,
+            time.monotonic() + 5,
+            lambda *_: pytest.fail("exact label"),
+        )
+        assert len(rows) == 1
+        hit = rows[0]
+        assert hit["observation"]["value"] == value
+        assert hit["observation"]["period"] == year
+        assert hit["url"].endswith(f"indicator/EX.SIZE?format=json&date={year}")
+        assert hit["archive_url"] == (
+            "https://api.worldbank.org/v2/en/indicator/EX.SIZE?downloadformat=csv"
+        )
+        assert str(value) in hit["snippet"]
+    assert zip_calls == [
+        "https://api.worldbank.org/v2/en/indicator/EX.SIZE?downloadformat=csv"
+    ]
+
+
+def test_observation_citations_keep_records_before_unique_archives():
+    hits = [
+        {
+            "url": "https://example.org/a",
+            "title": "Record A",
+            "archive_url": "https://example.org/series.csv",
+        },
+        {
+            "url": "https://example.org/b",
+            "title": "Record B",
+            "archive_url": "https://example.org/series.csv",
+        },
+        {
+            "url": "https://example.org/a",
+            "title": "Record A",
+            "archive_url": "https://example.org/series.csv",
+        },
+        {"url": "https://example.org/c", "title": "Record C"},
+    ]
+    assert question_evidence.observation_citations(hits) == [
+        {"title": "Record A", "url": "https://example.org/a"},
+        {"title": "Record B", "url": "https://example.org/b"},
+        {"title": "Record C", "url": "https://example.org/c"},
+        {
+            "title": "Record A (source archive)",
+            "url": "https://example.org/series.csv",
+        },
+    ]
+
+
+def _benchmark_module():
+    path = (
+        Path(__file__).resolve().parents[2]
+        / "scripts"
+        / "benchmark_factual_questions.py"
+    )
+    spec = importlib.util.spec_from_file_location("benchmark_factual_test", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_oracle_fetch_retries_transient_statuses(monkeypatch):
+    module = _benchmark_module()
+    sleeps = []
+    monkeypatch.setattr(module.time, "sleep", sleeps.append)
+    replies = [
+        httpx.Response(429, headers={"Retry-After": "0"}),
+        httpx.Response(503),
+        httpx.Response(200, json={"value": 7}),
+    ]
+
+    def handler(request):
+        return replies.pop(0)
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        response = module._oracle_get(client, "https://example.org/observation")
+    assert response.json() == {"value": 7}
+    assert sleeps == [0.0, 1.0]
+
+
+def test_oracle_fetch_stops_after_bounded_retries(monkeypatch):
+    module = _benchmark_module()
+    sleeps = []
+    monkeypatch.setattr(module.time, "sleep", sleeps.append)
+    calls = []
+
+    def handler(request):
+        calls.append(request.url)
+        return httpx.Response(500)
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        with pytest.raises(httpx.HTTPStatusError):
+            module._oracle_get(client, "https://example.org/observation")
+    assert len(calls) == 4
+    assert sleeps == [0.5, 1.0, 2.0]
 
 
 @pytest.mark.parametrize("operands,route", [([18, 5], "research"), ([5, 18], "web")])

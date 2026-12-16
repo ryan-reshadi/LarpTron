@@ -28,6 +28,30 @@ from urllib.parse import urlsplit
 import httpx
 import psutil
 
+_ORACLE_RETRY_STATUSES = frozenset({429, 500, 502, 503, 504})
+
+
+def _oracle_get(client, url):
+    """Fetch an oracle observation with a bounded retry for transient errors."""
+    for attempt in range(4):
+        try:
+            response = client.get(url)
+        except httpx.TransportError:
+            if attempt == 3:
+                raise
+            time.sleep(min(0.5 * 2**attempt, 4.0))
+            continue
+        if response.status_code in _ORACLE_RETRY_STATUSES and attempt < 3:
+            delay = min(0.5 * 2**attempt, 4.0)
+            retry_after = response.headers.get("retry-after", "").strip()
+            if retry_after.isdigit():
+                delay = min(float(retry_after), 5.0)
+            time.sleep(delay)
+            continue
+        response.raise_for_status()
+        return response
+    raise AssertionError("unreachable")
+
 
 @dataclass(frozen=True)
 class Observation:
@@ -38,8 +62,7 @@ class Observation:
     domain: str
 
     def read(self, client):
-        response = client.get(self.url)
-        response.raise_for_status()
+        response = _oracle_get(client, self.url)
         data = response.json()
         if self.domain == "weather":
             return data["daily"]["temperature_2m_max"][0]
