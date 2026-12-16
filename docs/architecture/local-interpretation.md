@@ -66,11 +66,18 @@ One canonical contract separates conversation, retrieval and execution:
   or request research. Numerical and current factual questions enter retrieval.
 * Web access follows `ULTRON_TOOLS_ALLOWED` and `ULTRON_TOOLS_DENIED`.
   Retrieval can use the configured search engine, linked pages and tables,
-  live Wikidata properties, and the World Bank indicator catalog. Verified
-  public answers can be reused for the same question for 15 minutes.
+  live Wikidata properties, the World Bank indicator catalog, Open-Meteo
+  historical daily highs at supplied coordinates, and Jolpica race results.
+  Named measurements use publisher records before general search. World Bank
+  record timeouts fall back to its bulk CSV series; both series and race
+  seasons can be reused for 15 minutes. Verified public answers can be reused
+  for the same question for 15 minutes.
 * The research route uses eligible free OpenCode models in a temporary
   workspace. Ultron handles retrieval and checks cited passages and calculation
-  inputs. Quota failures return control to the local path. Audit events include
+  inputs. Research honors provider cooldowns separately from mission models.
+  In agent-first mode an agent can explain a comparison. Its operation, operands,
+  dates and citations are checked against the publisher records. A failed
+  comparison falls back to the direct calculation. Audit events include
   the route, stage times, cache status, delegation reason and outcome. Replies
   keep the existing `reply_to` and `sources` fields.
 * Run `python scripts/benchmark_factual_questions.py --count 5 --seed 41391`
@@ -80,6 +87,12 @@ One canonical contract separates conversation, retrieval and execution:
   cited answers within 8 seconds for single lookups and 25 seconds for complex
   questions, plus a correct live external-agent answer. The answering process
   receives only the question. The grader retrieves the reference observations.
+  Recorded 2026-12-15: `--count 100 --seed 41391` passed 100/100 simple cases
+  (p50 0.172 s, p95 0.516 s, max 0.985 s) and 100/100 complex cases (p50
+  0.250 s, p95 0.656 s, max 0.906 s), with no errors and all sources cited.
+  The 5-case sample passed 5/5 in both tiers (p50 0.578 s and 0.406 s; p95
+  0.906 s and 0.985 s). The separate `--release` smoke and live-agent checks
+  remain quota-dependent and were not part of this recorded run.
 * Task messages create or update a Work Item. `runnable` decides execution:
   ordinary to-dos stay tracked with no Agent Run; only runnable work items
   create runs, and retries or follow-ups create additional runs for the same

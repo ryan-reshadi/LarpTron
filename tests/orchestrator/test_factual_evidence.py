@@ -1,8 +1,10 @@
 """Generated numerical questions. Every observation comes from the test source."""
 
+import io
 import json
 import random
 import time
+import zipfile
 
 import httpx
 import pytest
@@ -16,7 +18,14 @@ from ultron.orchestrator import (
 )
 
 
-def test_live_catalog_uses_publisher_labels_and_dates(monkeypatch):
+@pytest.mark.parametrize(
+    "wording",
+    [
+        "What was the World Bank sample size of Example in {year}?",
+        "What was Example’s sample size in {year} according to the World Bank?",
+    ],
+)
+def test_live_catalog_uses_publisher_labels_and_dates(monkeypatch, wording):
     indexes = {
         "country": [("WLD", "World"), ("ABC", "Example")],
         "indicator": [("EX.SIZE", "Sample size (items)")],
@@ -48,7 +57,7 @@ def test_live_catalog_uses_publisher_labels_and_dates(monkeypatch):
         lambda url, deadline: get(url, deadline).json(),
     )
     for year in ("2022", "2021"):
-        q = f"What was the World Bank sample size of Example in {year}?"
+        q = wording.format(year=year)
         rows = indicator_catalog.observations(
             q, None, time.monotonic() + 1, lambda *_: pytest.fail("exact label")
         )
@@ -60,6 +69,41 @@ def test_date_in_search_result_is_not_a_measurement():
     assert not question_evidence.answers_measure(q, "Lisbon weather data for 2022.")
     assert not question_evidence.answers_measure(q, "Lisbon weather on 2022-05-02.")
     assert question_evidence.answers_measure(q, "On 2022-05-02 it reached 18.8 °C.")
+
+
+def test_world_bank_timeout_uses_publisher_csv_for_the_exact_series(monkeypatch):
+    content = io.BytesIO()
+    with zipfile.ZipFile(content, "w") as bundle:
+        bundle.writestr(
+            "API_example.csv",
+            "Data Source,World Development Indicators\n\n"
+            "Country Name,Country Code,Indicator Name,Indicator Code,2013,2014\n"
+            "Example,ABC,Sample size,EX.SIZE,25,91\n",
+        )
+
+    def get(url, **kwargs):
+        return httpx.Response(
+            200, content=content.getvalue(), request=httpx.Request("GET", url)
+        )
+
+    def archive(url, deadline, *, loader=None):
+        if loader:
+            return loader(url, deadline)
+        raise httpx.ReadTimeout("publisher timed out")
+
+    monkeypatch.setattr(indicator_catalog, "archive", archive)
+    monkeypatch.setattr(indicator_catalog.httpx, "get", get)
+    deadline = time.monotonic() + 2
+    rows, source = indicator_catalog._observation_rows(
+        "https://example.org", "ABC", "EX.SIZE", "2013", deadline
+    )
+    assert rows[0]["value"] == 25 and source.endswith("/EX.SIZE?downloadformat=csv")
+    assert (
+        indicator_catalog._observation_rows(
+            "https://example.org", "ABC", "EX.OTHER", "2013", deadline
+        )[0]
+        == []
+    )
 
 
 @pytest.mark.parametrize("operands,route", [([18, 5], "research"), ([5, 18], "web")])

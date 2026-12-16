@@ -133,6 +133,15 @@ def _comparison(question, hits):
     return operation, (a, b), value
 
 
+def observation_citations(hits):
+    """Link the dated records and any bulk distribution actually used."""
+    sources = {hit["url"]: hit["title"] for hit in hits}
+    for hit in hits:
+        if hit.get("archive_url"):
+            sources.setdefault(hit["archive_url"], f"{hit['title']} (source archive)")
+    return [{"title": title, "url": url} for url, title in sources.items()]
+
+
 def compare_observations(question, hits):
     """Compare two selected observations only when semantics and order are explicit."""
     calculation = _comparison(question, hits)
@@ -146,7 +155,7 @@ def compare_observations(question, hits):
         f"{value:,.2f}".rstrip("0").rstrip(".")
         + ("%." if operation == "Percentage" else ".")
     )
-    return answer, [{"title": h["title"], "url": h["url"]} for h in hits]
+    return answer, observation_citations(hits)
 
 
 def confirms_comparison(question, hits, raw, checked):

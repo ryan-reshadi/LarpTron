@@ -1,18 +1,21 @@
 """Find observations through the World Bank's published country and indicator indexes.
 
-Only identifiers and measure labels are cached. Observations are fetched for
-the requested period. The catalog carries no preselected countries or series.
+Look up the requested country and period in the publisher's API. Its bulk CSV
+distribution supplies the same series when the record endpoint times out.
 """
 
+import csv
+import io
 import math
 import re
 import time
+import zipfile
 from collections import Counter
 from functools import lru_cache
 
 import httpx
 
-from ultron.orchestrator.public_observations import archive
+from ultron.orchestrator.public_observations import archive, fetch_observation
 
 _BASE = "https://api.worldbank.org/v2"
 _STOP = set(
@@ -29,9 +32,7 @@ def _index(resource):
         "country": "country?format=json&per_page=400",
         "indicator": "source/2/indicator?format=json&per_page=20000",
     }[resource]
-    result = httpx.get(f"{_BASE}/{path}", timeout=2.5)
-    result.raise_for_status()
-    payload = result.json()
+    payload = fetch_observation(f"{_BASE}/{path}", time.monotonic() + 6)
     if (
         not isinstance(payload, list)
         or len(payload) != 2
@@ -45,6 +46,92 @@ def _index(resource):
 
 def _terms(text):
     return set(re.findall(r"[a-z]+", text.lower())) - _STOP
+
+
+def _bulk_series(url, deadline):
+    """Read the publisher's WDI CSV distribution in memory."""
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise TimeoutError
+    response = httpx.get(url, follow_redirects=True, timeout=min(4, remaining))
+    response.raise_for_status()
+    with zipfile.ZipFile(io.BytesIO(response.content)) as bundle:
+        member = next(
+            (
+                m
+                for m in bundle.infolist()
+                if m.filename.startswith("API_")
+                and m.filename.endswith(".csv")
+                and m.file_size <= 16_000_000
+            ),
+            None,
+        )
+        if not member:
+            raise ValueError("World Bank series CSV is missing")
+        with bundle.open(member) as stream:
+            rows = csv.reader(io.TextIOWrapper(stream, encoding="utf-8-sig"))
+            header = next(
+                (
+                    r
+                    for r in rows
+                    if r[:4]
+                    == [
+                        "Country Name",
+                        "Country Code",
+                        "Indicator Name",
+                        "Indicator Code",
+                    ]
+                ),
+                None,
+            )
+            if not header:
+                raise ValueError("World Bank series header is missing")
+            return {r[1]: dict(zip(header, r)) for r in rows if len(r) == len(header)}
+
+
+def _observation_rows(url, code, indicator, year, deadline):
+    try:
+        payload = archive(url, min(deadline, time.monotonic() + 2.5))
+        if (
+            isinstance(payload, list)
+            and len(payload) == 2
+            and isinstance(payload[1], list)
+        ):
+            return payload[1], None
+        return [], None
+    except httpx.HTTPStatusError as exc:
+        if (
+            exc.response.status_code not in (502, 503, 504)
+            or "retry-after" in exc.response.headers
+        ):
+            raise
+    except (TimeoutError, httpx.TransportError):
+        pass
+    bulk_url = f"{_BASE}/en/indicator/{indicator}?downloadformat=csv"
+    try:
+        series = archive(bulk_url, deadline, loader=_bulk_series)
+    except zipfile.BadZipFile as exc:
+        raise ValueError("Invalid World Bank series download") from exc
+    record = series.get(code, {})
+    if record.get("Indicator Code") != indicator:
+        return [], None
+    period = year or max(
+        (k for k, v in record.items() if re.fullmatch(r"\d{4}", k) and v), default=""
+    )
+    raw = record.get(period)
+    if not raw:
+        return [], None
+    value = int(raw) if re.fullmatch(r"-?\d+", raw) else float(raw)
+    if not math.isfinite(value):
+        return [], None
+    row = {
+        "countryiso3code": code,
+        "country": {"value": record["Country Name"]},
+        "indicator": {"id": indicator, "value": record["Indicator Name"]},
+        "value": value,
+        "date": period,
+    }
+    return [row], bulk_url
 
 
 def candidates(question):
@@ -110,6 +197,16 @@ def observations(question, provider, deadline, complete):
         question,
         re.I,
     )
+    if not subjects:
+        for _, _, country in countries:
+            possessive = re.search(
+                rf"\b{re.escape(country)}['’]s\s+(.+?)"
+                r"(?=\s+(?:in|for|during|according to|as of)\b|[?;]|$)",
+                question,
+                re.I,
+            )
+            if possessive:
+                subjects.append(possessive[1])
     if len({s.casefold() for s in subjects}) > 1:
         return []
     phrase = subjects[0].strip().casefold() if subjects else ""
@@ -160,16 +257,11 @@ def observations(question, provider, deadline, complete):
         )
         if deadline <= time.monotonic():
             break
-        series_url = (
-            f"{_BASE}/country/{code}/indicator/{indicator}?format=json&per_page=100"
-        )
-        payload = archive(series_url, deadline)
-        if not isinstance(payload, list) or len(payload) != 2 or not payload[1]:
-            continue
+        rows, bulk_url = _observation_rows(url, code, indicator, year, deadline)
         row = next(
             (
                 item
-                for item in payload[1]
+                for item in rows
                 if (not year or item["date"] == year) and item.get("value") is not None
             ),
             None,
@@ -192,7 +284,7 @@ def observations(question, provider, deadline, complete):
             {
                 "title": "World Bank · " + row["indicator"]["value"],
                 "url": url,
-                "archive_url": series_url,
+                **({"archive_url": bulk_url} if bulk_url else {}),
                 "snippet": f"{heading}: {row['value']:,}.",
                 "display": f"{heading}: {display}.",
                 "observation": {

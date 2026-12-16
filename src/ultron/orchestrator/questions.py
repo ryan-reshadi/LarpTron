@@ -276,10 +276,11 @@ def _data_sources(question, provider, deadline):
             )
             if observations:
                 return observations
+        except (TimeoutError, httpx.HTTPError):
+            # The named publisher has already been tried inside its budget.
+            return []
         except (
             LocalModelError,
-            TimeoutError,
-            httpx.HTTPError,
             ValueError,
             KeyError,
             TypeError,
@@ -544,9 +545,10 @@ def answer_question(route, question, provider: LocalModelProvider, *, research=N
         )
     ):
         row = data_hits[0]
-        verified = row.get("display", row["snippet"]), [
-            {"title": row["title"], "url": row["url"]}
-        ]
+        verified = (
+            row.get("display", row["snippet"]),
+            question_evidence.observation_citations([row]),
+        )
     if route != "research" and not verified:
         options = question_evidence.passages(question, hits)
         if options:

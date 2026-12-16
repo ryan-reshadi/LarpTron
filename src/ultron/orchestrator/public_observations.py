@@ -124,13 +124,13 @@ _ARCHIVES = {}
 _ARCHIVE_LOCK = Lock()
 
 
-def archive(url, deadline):
+def archive(url, deadline, *, loader=None):
     """Reuse publisher series for up to 15 minutes across related questions."""
     with _ARCHIVE_LOCK:
         cached = _ARCHIVES.get(url)
         if cached and cached[0] > time.monotonic():
             return cached[1]
-    data = fetch_observation(url, deadline)
+    data = (loader or fetch_observation)(url, deadline)
     with _ARCHIVE_LOCK:
         if len(_ARCHIVES) >= 128:
             _ARCHIVES.pop(next(iter(_ARCHIVES)))
