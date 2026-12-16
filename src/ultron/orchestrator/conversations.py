@@ -11,9 +11,10 @@ from __future__ import annotations
 import logging
 import time
 from dataclasses import dataclass
+from functools import partial
 from typing import Any
 
-from ultron.orchestrator import questions, task_reads
+from ultron.orchestrator import question_research, questions, task_reads
 from ultron.orchestrator.context import (
     build_context,
     last_assistant_message,
@@ -349,6 +350,7 @@ class ConversationManager:
                     message=answer.outcome,
                     data={
                         "route": answer.route,
+                        **answer.audit,
                         "outcome": answer.outcome,
                         "elapsed": time.time() - message.created_at,
                     },
@@ -681,7 +683,18 @@ class ConversationManager:
                     question
                     if isinstance(question, questions.Answer)
                     else questions.answer_question(
-                        question, message.content, self.local_interpreter.provider
+                        question,
+                        message.content,
+                        self.local_interpreter.provider,
+                        research=(
+                            partial(
+                                question_research.research,
+                                self.supervisor,
+                                self.config.opencode_command,
+                            )
+                            if self.config.runtime == "opencode"
+                            else None
+                        ),
                     )
                 )
                 result = self._finish_question(message, answer)
@@ -702,9 +715,7 @@ class ConversationManager:
             logger.exception("local interpretation failed")
             return self._fail(message, f"Local interpretation failed: {exc}")
         if outcome.outcome == "clarification_required":
-            self.store.set_message_state(
-                message_id, MessageState.NEEDS_CLARIFICATION
-            )
+            self.store.set_message_state(message_id, MessageState.NEEDS_CLARIFICATION)
             assistant = self._reply(conversation_id, outcome.reply, reply_to=message_id)
             self.store.set_message_state(message_id, MessageState.COMPLETED)
             self.store.append_audit(

@@ -60,27 +60,26 @@ One canonical contract separates conversation, retrieval and execution:
   empty list, and reload the selected records. Explicit `/tasks` still shows
   legacy tasks. These reads use the shared text and speech path and require
   zero model calls.
-* Standalone questions use the same typed and speech endpoints. Identity, bounded
-  arithmetic and country capitals can return a completed reply on submission.
-  An earlier pending turn or clarification takes precedence. Other public facts
-  use a short local prompt, with automatic retrieval for current facts, records
-  and uncertainty.
-* Set `ULTRON_TOOLS_ALLOWED=web` or add `web` to an existing allowlist to
-  enable lookup. An explicit `ULTRON_TOOLS_DENIED=web` disables it. Lookup
-  sends the standalone question or public subject to the provider. It shares
-  a 12-second deadline across retrieval and local synthesis. The public
-  population indicator and Guinness novel record have primary-source lookups.
-  General search uses the configured web search engine and its fallback.
-* Replies carry `reply_to` and a `sources` list of title/URL pairs. An immediate
-  answer also includes the persisted row in `data.assistant_message`. The HUD
-  displays source links separately from speech. The `question_answer` audit
-  event records route, elapsed time and outcome, including unavailable search
-  and insufficient evidence.
-* The offline country reference uses the World Bank's English country names,
-  codes and listed capitals (snapshot 2026-12-15). Live population answers
-  identify the year of the latest available annual estimate.
-  [World Bank country API](https://datahelpdesk.worldbank.org/knowledgebase/articles/898590-country-api-queries)
-  · [World Bank data terms](https://www.worldbank.org/en/about/legal/terms-of-use-for-datasets)
+* Identity and bounded arithmetic complete at submission when conversation
+  ordering permits. Other standalone public questions use the same typed and
+  speech queue. The short local router can answer, clarify, request a lookup,
+  or request research. Numerical and current factual questions enter retrieval.
+* Web access follows `ULTRON_TOOLS_ALLOWED` and `ULTRON_TOOLS_DENIED`.
+  Retrieval can use the configured search engine, linked pages and tables,
+  live Wikidata properties, and the World Bank indicator catalog. Verified
+  public answers can be reused for the same question for 15 minutes.
+* The research route uses eligible free OpenCode models in a temporary
+  workspace. Ultron handles retrieval and checks cited passages and calculation
+  inputs. Quota failures return control to the local path. Audit events include
+  the route, stage times, cache status, delegation reason and outcome. Replies
+  keep the existing `reply_to` and `sources` fields.
+* Run `python scripts/benchmark_factual_questions.py --count 5 --seed 41391`
+  for a repeatable development sample. The default launches a separate local
+  API and database. `--release` evaluates two fresh cold 100-case tiers per
+  seed, stopping on a failed run. Both runs require at least 95% correct,
+  cited answers within 8 seconds for single lookups and 25 seconds for complex
+  questions, plus a correct live external-agent answer. The answering process
+  receives only the question. The grader retrieves the reference observations.
 * Task messages create or update a Work Item. `runnable` decides execution:
   ordinary to-dos stay tracked with no Agent Run; only runnable work items
   create runs, and retries or follow-ups create additional runs for the same

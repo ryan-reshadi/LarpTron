@@ -595,8 +595,9 @@ class TestDiscoveryAndPasswords:
 
 
 class TestManagedServer:
+    @pytest.mark.parametrize("evidence_only", [False, True])
     def test_server_start_passes_password_and_checks_v2_info(
-        self, monkeypatch
+        self, monkeypatch, evidence_only
     ) -> None:
         seen: dict[str, Any] = {}
         checked: dict[str, Any] = {}
@@ -632,15 +633,23 @@ class TestManagedServer:
             "ultron.orchestrator.runtime.subprocess.Popen", fake_popen
         )
         monkeypatch.setattr("ultron.orchestrator.runtime.httpx.get", fake_get)
-        server = OpenCodeServer(
-            command="opencode", workspace="", password="", start_timeout=2.0
-        )
+        monkeypatch.delenv("OPENCODE_CONFIG_CONTENT", raising=False)
+        server = OpenCodeServer(start_timeout=2.0, evidence_only=evidence_only)
         try:
             base_url = server.start()
         finally:
             server.stop()
         assert base_url == f"http://127.0.0.1:{server.port}"
         assert seen["argv"][:2] == ["/fake/opencode-cli", "serve"]
+        if evidence_only:
+            assert json.loads(seen["env"]["OPENCODE_CONFIG_CONTENT"]) == {
+                "permissions": [
+                    {"action": "*", "resource": "*", "effect": "deny"},
+                    {"action": "read", "resource": "evidence.txt", "effect": "allow"},
+                ]
+            }
+        else:
+            assert "OPENCODE_CONFIG_CONTENT" not in seen["env"]
         assert seen["env"]["OPENCODE_PASSWORD"] == server.password
         assert seen["env"]["OPENCODE_SERVER_PASSWORD"] == server.password
         assert checked["url"].endswith("/api/info")

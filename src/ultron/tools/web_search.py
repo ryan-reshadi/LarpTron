@@ -666,6 +666,10 @@ class WebSearchTool(BaseTool):
                 if "no results found" not in str(exc).lower():
                     raise
                 raw_results = []
+            raw_results = [
+                r for r in raw_results
+                if str(r.get("href") or "").startswith(("https://","http://"))
+            ]
             if not raw_results and self._deadline - time.monotonic() > 2:
                 other = DDGS(timeout=math.ceil(self._search_timeout()))
                 raw_results = other.text(query, max_results=max_results, backend="auto")

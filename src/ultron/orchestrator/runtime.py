@@ -42,6 +42,7 @@ from ultron.orchestrator.models import OrchestratorError
 logger = logging.getLogger(__name__)
 
 EventSink = Callable[["RuntimeEvent"], None]
+RESEARCH_EVIDENCE_FILE = "evidence.txt"
 
 
 class RuntimeError_(OrchestratorError):
@@ -415,11 +416,13 @@ class OpenCodeServer:
         workspace: str = "",
         password: str = "",
         start_timeout: float = 30.0,
+        evidence_only: bool = False,
     ) -> None:
         self.command = command
         self.workspace = workspace
         self.password = password or secrets.token_urlsafe(32)
         self.start_timeout = start_timeout
+        self.evidence_only = evidence_only
         self.port = 0
         self.process: subprocess.Popen[bytes] | None = None
         self.base_url = ""
@@ -437,6 +440,19 @@ class OpenCodeServer:
             )
         self.port = _free_port()
         env = dict(os.environ)
+        if self.evidence_only:
+            env["OPENCODE_CONFIG_CONTENT"] = json.dumps(
+                {
+                    "permissions": [
+                        {"action": "*", "resource": "*", "effect": "deny"},
+                        {
+                            "action": "read",
+                            "resource": RESEARCH_EVIDENCE_FILE,
+                            "effect": "allow",
+                        },
+                    ]
+                }
+            )
         env["OPENCODE_PASSWORD"] = self.password
         env["OPENCODE_SERVER_PASSWORD"] = self.password
         self._log_path = Path(tempfile.gettempdir()) / (
