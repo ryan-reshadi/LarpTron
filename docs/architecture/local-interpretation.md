@@ -83,16 +83,32 @@ One canonical contract separates conversation, retrieval and execution:
 * Run `python scripts/benchmark_factual_questions.py --count 5 --seed 41391`
   for a repeatable development sample. The default launches a separate local
   API and database. `--release` evaluates two fresh cold 100-case tiers per
-  seed, stopping on a failed run. Both runs require at least 95% correct,
-  cited answers within 8 seconds for single lookups and 25 seconds for complex
-  questions, plus a correct live external-agent answer. The answering process
-  receives only the question. The grader retrieves the reference observations.
+  seed, stopping on a failed run; pass `--strategy early_agent` so the
+  live-agent check can answer a comparison. Both runs require at least 95%
+  correct, cited answers within 8 seconds for single lookups and 25 seconds
+  for complex questions, plus a correct live external-agent answer. The
+  answering process receives only the question. The grader retrieves the
+  reference observations.
   Recorded 2026-12-15: `--count 100 --seed 41391` passed 100/100 simple cases
   (p50 0.172 s, p95 0.516 s, max 0.985 s) and 100/100 complex cases (p50
   0.250 s, p95 0.656 s, max 0.906 s), with no errors and all sources cited.
   The 5-case sample passed 5/5 in both tiers (p50 0.578 s and 0.406 s; p95
-  0.906 s and 0.985 s). The separate `--release` smoke and live-agent checks
-  remain quota-dependent and were not part of this recorded run.
+  0.906 s and 0.985 s).
+  Release gate attempt 2026-12-15:
+  `.venv/Scripts/python.exe scripts/benchmark_factual_questions.py --release
+  --strategy early_agent` exited 1 after its first run (seed
+  2229139258646137920), so the harness stopped before the second fresh run.
+  That run passed 100/100 simple cases (p50 0.250 s, p95 0.906 s, max
+  2.703 s) and 96/100 complex cases (p50 0.266 s, p95 1.719 s, max 7.328 s);
+  both tiers met the 95% threshold. Its four failed complex cases returned
+  the correct answer, but the grader's World Bank oracle fetch raised
+  `ReadTimeout` after bounded retries. No complex case received audit route
+  `research`: 100 simple and 30 complex questions had no agent attempt, 69
+  complex questions got `no_eligible_model`, and one got `rate_limited`; all
+  200 routes stayed `web`. Probing all 10 registered free OpenCode models
+  returned `opencode failed: Free usage limit reached. Connect a provider or
+  subscribe to OpenCode Go to keep going, or switch models.` with retry-after
+  values from 3656 to 4477 seconds. The gate and thresholds were not weakened.
 * Task messages create or update a Work Item. `runnable` decides execution:
   ordinary to-dos stay tracked with no Agent Run; only runnable work items
   create runs, and retries or follow-ups create additional runs for the same
