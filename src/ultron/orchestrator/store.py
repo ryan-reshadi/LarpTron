@@ -15,7 +15,7 @@ import threading
 import time
 from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Iterable, Mapping, Sequence
+from typing import Any, Iterable, Iterator, Mapping, Sequence
 
 from ultron.orchestrator.models import (
     AgentSession,
@@ -812,6 +812,18 @@ class OrchestratorStore:
             ).fetchone()
         return self._message_row(row) if row else None
 
+    def previous_assistant_turn(self, message: Message) -> Message | None:
+        """Include an earlier user's reply even when it finished after submission."""
+        with self._lock:
+            row = self._execute(
+                "SELECT a.* FROM messages a LEFT JOIN messages u "
+                "ON u.message_id=a.reply_to AND u.conversation_id=a.conversation_id "
+                "WHERE a.conversation_id=? AND a.role='assistant' "
+                "AND coalesce(u.seq,a.seq) < ? ORDER BY a.seq DESC LIMIT 1",
+                (message.conversation_id, message.seq),
+            ).fetchone()
+        return self._message_row(row) if row else None
+
     def require_message(self, message_id: str) -> Message:
         message = self.get_message(message_id)
         if message is None:
@@ -1038,6 +1050,22 @@ class OrchestratorStore:
         with self._lock:
             rows = self._execute(sql, params).fetchall()
         return [self._work_item_row(row) for row in rows]
+
+    def iter_conversation_work_items(
+        self, conversation_id: str, states: Sequence[str] = ()
+    ) -> Iterator[WorkItem]:
+        """Stream the whole selection for date filtering and an exact total."""
+        sql = "SELECT * FROM work_items WHERE conversation_id=?"
+        if states:
+            sql += " AND state IN (" + ",".join("?" for _ in states) + ")"
+        sql += " ORDER BY priority DESC, created_at, rowid"
+        with self._lock:
+            cursor = self._execute(sql, (conversation_id, *states))
+            try:
+                for row in cursor:
+                    yield self._work_item_row(row)
+            finally:
+                cursor.close()
 
     _WORK_ITEM_UPDATABLE = frozenset(
         {

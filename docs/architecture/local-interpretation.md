@@ -52,6 +52,14 @@ One canonical contract separates conversation, retrieval and execution:
   `clarification_required`, `clarification_question`. Intents are
   `create_work_item`, `update_work_item`, `cancel_work_item`, `mixed`, `answer`
   and `clarify`.
+* Task lists, counts and details read canonical Work Items in the current
+  conversation. Upcoming lists include open, in-progress and blocked items.
+  Relative dates use the submitting device's time zone, falling back to
+  `ULTRON_LOCAL_TIMEZONE` or the local clock. The reply shows up to eight titles
+  and counts all matches. Follow-ups use the persisted selection, including an
+  empty list, and reload the selected records. Explicit `/tasks` still shows
+  legacy tasks. These reads use the shared text and speech path and require
+  zero model calls.
 * Standalone questions use the same typed and speech endpoints. Identity, bounded
   arithmetic and country capitals can return a completed reply on submission.
   An earlier pending turn or clarification takes precedence. Other public facts

@@ -13,7 +13,7 @@ import time
 from dataclasses import dataclass
 from typing import Any
 
-from ultron.orchestrator import questions
+from ultron.orchestrator import questions, task_reads
 from ultron.orchestrator.context import (
     build_context,
     last_assistant_message,
@@ -161,7 +161,10 @@ class ConversationManager:
                 raise OrchestratorError("Message id is already in use")
             assistant = self.store.reply_for(existing)
             is_pending = existing.state == MessageState.INTERPRETATION_PENDING.value
-            quiet = is_pending and bool(self._classify_question(existing))
+            quiet = is_pending and bool(
+                task_reads.parse_read(existing.content)
+                or self._classify_question(existing)
+            )
             details = {"assistant_message": assistant.to_dict()} if assistant else {}
             if quiet:
                 details["question_pending"] = True
@@ -226,17 +229,20 @@ class ConversationManager:
         if command is not None and self.commands is not None:
             return self._run_command(command, conversation, message)
 
-        active = resolve_background_followup(self.store, conversation_id, raw)
-        if active is not None:
-            return self._answer_completion_followup(conversation, message, active)
-        followup = resolve_completion_followup(self.store, conversation_id, raw)
-        if followup is not None:
-            return self._answer_completion_followup(conversation, message, followup)
+        zone = task_reads.request_zone()
+        waiting = self.store.has_pending_turn_before(message)
+        read = task_reads.parse_read(raw)
+        if not waiting:
+            result = self._finish_task_read(message, zone, immediate=True)
+            if result:
+                return result
+        if not (waiting and read):
+            result = self._run_job_followup(conversation, message, immediate=True)
+            if result:
+                return result
 
         question = self._classify_question(message)
-        if isinstance(
-            question, questions.Answer
-        ) and not self.store.has_pending_turn_before(message):
+        if isinstance(question, questions.Answer) and not waiting:
             self.store.set_message_state(
                 message.message_id, MessageState.ROUTED_DETERMINISTIC
             )
@@ -280,6 +286,7 @@ class ConversationManager:
                 "message_id": pending.message_id,
                 "request_id": request_id,
                 "revision": revision,
+                "task_read_timezone": zone,
             },
             dedupe_key=f"interpret:{pending.message_id}",
         )
@@ -288,8 +295,8 @@ class ConversationManager:
             state="interpretation_pending",
             request_id=request_id,
             queued=True,
-            acknowledgement="" if question else IMMEDIATE_ACKNOWLEDGEMENT,
-            data={"question_pending": True} if question else {},
+            acknowledgement="" if question or read else IMMEDIATE_ACKNOWLEDGEMENT,
+            data={"question_pending": True} if question or read else {},
         )
 
     def _classify_question(self, message: Message):
@@ -304,6 +311,17 @@ class ConversationManager:
         ):
             return question
         return None
+
+    def _finish_task_read(self, message: Message, zone: str, *, immediate: bool):
+        with self.store.transaction():
+            reply = task_reads.answer_task_read(self.store, message, zone)
+            if reply is None:
+                return None
+            if immediate:
+                self.store.set_message_state(
+                    message.message_id, MessageState.ROUTED_DETERMINISTIC
+                )
+            return self._finish_question(message, questions.Answer(reply, "task_read"))
 
     def _finish_question(
         self, message: Message, answer: questions.Answer
@@ -358,15 +376,23 @@ class ConversationManager:
         )
 
     # -- deterministic completion follow-ups ----------------------------
-    def _answer_completion_followup(
+    def _run_job_followup(
         self,
         conversation: Conversation,
         message: Message,
-        followup: dict[str, Any],
-    ) -> SubmissionResult:
-        self.store.set_message_state(
-            message.message_id, MessageState.ROUTED_DETERMINISTIC
+        *,
+        immediate: bool,
+    ) -> SubmissionResult | None:
+        args = self.store, conversation.conversation_id, message.content
+        followup = resolve_background_followup(*args) or resolve_completion_followup(
+            *args
         )
+        if not followup:
+            return None
+        if immediate:
+            self.store.set_message_state(
+                message.message_id, MessageState.ROUTED_DETERMINISTIC
+            )
         mission_id = str(followup.get("mission_id") or "")
         reply = str(followup.get("reply") or "")
         assistant = self._reply(
@@ -495,6 +521,7 @@ class ConversationManager:
                 request_id=str(payload.get("request_id") or ""),
                 revision=int(payload.get("revision") or 0),
                 attempt=int(payload.get("attempt") or 0),
+                task_read_timezone=str(payload.get("task_read_timezone") or ""),
             )
         except Exception as exc:  # noqa: BLE001 - a job never kills the lane
             logger.exception("interpretation job failed")
@@ -531,6 +558,7 @@ class ConversationManager:
         request_id: str,
         revision: int,
         attempt: int,
+        task_read_timezone: str = "",
     ) -> dict[str, Any]:
         if not conversation_id or not message_id:
             return {"handled": True, "status": "error", "error": "bad payload"}
@@ -538,13 +566,24 @@ class ConversationManager:
         message = self.store.get_message(message_id)
         if message is None:
             return {"handled": True, "status": "skipped", "reason": "no message"}
-        local_enabled = (
-            self.local_interpreter is not None
-            and getattr(self.local_interpreter, "enabled", False)
+        local_enabled = self.local_interpreter is not None and getattr(
+            self.local_interpreter, "enabled", False
         )
-        stale = self._stale_reason(
-            message, conversation, revision, local=local_enabled
-        )
+        if message.state == MessageState.INTERPRETATION_PENDING.value:
+            result = self._finish_task_read(
+                message, task_read_timezone, immediate=False
+            )
+            if not result and task_reads.parse_read(message.content):
+                result = self._run_job_followup(conversation, message, immediate=False)
+            if result:
+                return {
+                    "handled": True,
+                    "status": "answered",
+                    "outcome": "answered",
+                    "reply": result.reply,
+                    "reply_message": self.store.reply_for(message).message_id,
+                }
+        stale = self._stale_reason(message, conversation, revision, local=local_enabled)
         if stale:
             self._discard(message, stale)
             return {"handled": True, "status": "stale", "reason": stale}

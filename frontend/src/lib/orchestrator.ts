@@ -1,4 +1,5 @@
 import { apiFetch } from './api';
+import { timeZoneHeaders } from './timezone';
 
 /** Shared client for the OpenUltron control plane (`/api/...`). */
 
@@ -218,10 +219,10 @@ export async function orchestratorRequest<T>(
   return (await res.json()) as T;
 }
 
-function jsonRequest(method: string, body?: unknown): RequestInit {
+function jsonRequest(method: string, body?: unknown, headers: Record<string, string> = {}): RequestInit {
   return {
     method,
-    headers: { 'Content-Type': 'application/json' },
+    headers: { 'Content-Type': 'application/json', ...headers },
     body: body === undefined ? undefined : JSON.stringify(body),
   };
 }
@@ -321,12 +322,12 @@ export const orchestratorApi = {
   ) =>
     orchestratorRequest<SendMessageResult>(
       `/api/conversations/${encodeURIComponent(conversationId)}/messages`,
-      jsonRequest('POST', payload),
+      jsonRequest('POST', payload, timeZoneHeaders()),
     ),
   sendSpeech: (conversationId: string, transcript: string, messageId: string) =>
     orchestratorRequest<SendMessageResult | { state: 'muted'; reason: string }>(
       `/api/conversations/${encodeURIComponent(conversationId)}/speech`,
-      jsonRequest('POST', { transcript, message_id: messageId }),
+      jsonRequest('POST', { transcript, message_id: messageId }, timeZoneHeaders()),
     ),
 
   listWorkItems: (params: { conversation_id?: string; limit?: number } = {}) => {

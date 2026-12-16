@@ -41,7 +41,7 @@ _PATTERNS: tuple[tuple[str, re.Pattern[str], bool], ...] = (
     ),
     (
         LIST_TASKS,
-        re.compile(r"^(?:/tasks|tasks|list tasks|show tasks|my tasks)$"),
+        re.compile(r"^/tasks$"),
         False,
     ),
     (REPEAT, re.compile(r"^(?:/repeat|repeat|say that again|repeat that)$"), False),

@@ -937,13 +937,19 @@ class TestProviderOutcomes:
                 "pending_clarification": None,
             },
         )
-        fake.replies = [interp("answer", answer="Here is what I know.")]
-        harness.say(conversation, "Tell me about Unique named task")
+        fake.replies = [
+            interp(
+                "update_work_item",
+                [op_update_task(old.task_id, old.version, priority=90)],
+            )
+        ]
+        harness.say(conversation, "Make Unique named task high priority")
         prompt = fake.prompts[0]
         assert old.task_id in prompt
         assert active.task_id in prompt
         assert '"priority":60' in prompt
         assert "<USER_UTTERANCE>" in prompt
+        assert store.get_work_item(old.task_id).priority == 90
 
     def test_context_is_bounded_and_deterministic(
         self, local, conversation: str

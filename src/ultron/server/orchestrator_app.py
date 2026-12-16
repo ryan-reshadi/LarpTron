@@ -22,6 +22,7 @@ from pydantic import BaseModel, Field
 
 from ultron.orchestrator import Orchestrator, get_orchestrator
 from ultron.server.mission_routes import create_orchestrator_router
+from ultron.server.timezone_middleware import TimezoneMiddleware
 
 logger = logging.getLogger(__name__)
 STATIC_DIR = Path(__file__).resolve().parent / "static"
@@ -67,6 +68,7 @@ def create_orchestrator_app(
     static_dir: Path | None = None,
 ) -> FastAPI:
     app = FastAPI(title="OpenUltron", version="1.0.0")
+    app.add_middleware(TimezoneMiddleware)
     app.add_middleware(
         CORSMiddleware,
         allow_origins=[
