@@ -37,9 +37,9 @@ def _oracle_get(client, url):
         try:
             response = client.get(url)
         except httpx.TransportError:
-            if attempt == 3:
+            if attempt >= 1:
                 raise
-            time.sleep(min(0.5 * 2**attempt, 4.0))
+            time.sleep(0.5)
             continue
         if response.status_code in _ORACLE_RETRY_STATUSES and attempt < 3:
             delay = min(0.5 * 2**attempt, 4.0)
@@ -50,7 +50,6 @@ def _oracle_get(client, url):
             continue
         response.raise_for_status()
         return response
-    raise AssertionError("unreachable")
 
 
 @dataclass(frozen=True)

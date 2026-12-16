@@ -109,6 +109,10 @@ One canonical contract separates conversation, retrieval and execution:
   returned `opencode failed: Free usage limit reached. Connect a provider or
   subscribe to OpenCode Go to keep going, or switch models.` with retry-after
   values from 3656 to 4477 seconds. The gate and thresholds were not weakened.
+  A separate run of the harness's five release smoke checks passed: identity,
+  2+2, and 7 factorial returned `I'm Ultron.`, `4`, and `5040` in 0.016 s,
+  0.015 s, and 0.016 s, and both guard questions returned
+  `insufficient_evidence`.
 * Task messages create or update a Work Item. `runnable` decides execution:
   ordinary to-dos stay tracked with no Agent Run; only runnable work items
   create runs, and retries or follow-ups create additional runs for the same

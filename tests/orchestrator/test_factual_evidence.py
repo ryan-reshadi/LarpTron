@@ -306,6 +306,58 @@ def test_oracle_fetch_stops_after_bounded_retries(monkeypatch):
     assert sleeps == [0.5, 1.0, 2.0]
 
 
+def test_oracle_fetch_caps_retry_after(monkeypatch):
+    module = _benchmark_module()
+    sleeps = []
+    monkeypatch.setattr(module.time, "sleep", sleeps.append)
+    replies = [
+        httpx.Response(429, headers={"Retry-After": "120"}),
+        httpx.Response(200, json={"value": 7}),
+    ]
+
+    def handler(request):
+        return replies.pop(0)
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        response = module._oracle_get(client, "https://example.org/observation")
+    assert response.json() == {"value": 7}
+    assert sleeps == [5.0]
+
+
+def test_oracle_fetch_retries_transport_error_once(monkeypatch):
+    module = _benchmark_module()
+    sleeps = []
+    monkeypatch.setattr(module.time, "sleep", sleeps.append)
+    calls = []
+
+    def handler(request):
+        calls.append(request.url)
+        if len(calls) == 1:
+            raise httpx.ReadTimeout("oracle timed out", request=request)
+        return httpx.Response(200, json={"value": 9})
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        response = module._oracle_get(client, "https://example.org/observation")
+    assert response.json() == {"value": 9}
+    assert len(calls) == 2 and sleeps == [0.5]
+
+
+def test_oracle_fetch_stops_after_transport_retry(monkeypatch):
+    module = _benchmark_module()
+    sleeps = []
+    monkeypatch.setattr(module.time, "sleep", sleeps.append)
+    calls = []
+
+    def handler(request):
+        calls.append(request.url)
+        raise httpx.ReadTimeout("oracle timed out", request=request)
+
+    with httpx.Client(transport=httpx.MockTransport(handler)) as client:
+        with pytest.raises(httpx.ReadTimeout):
+            module._oracle_get(client, "https://example.org/observation")
+    assert len(calls) == 2 and sleeps == [0.5]
+
+
 @pytest.mark.parametrize("operands,route", [([18, 5], "research"), ([5, 18], "web")])
 def test_agent_first_comparison_checks_operand_order(monkeypatch, operands, route):
     q = "What is the World Bank population difference (first minus second)?"
