@@ -17,6 +17,7 @@ STATUS = "status"
 LIST_MISSIONS = "list_missions"
 SHOW_MISSION = "show_mission"
 LIST_TASKS = "list_tasks"
+SHOW_QUEUE = "show_queue"
 PAUSE_MISSION = "pause_mission"
 RESUME_MISSION = "resume_mission"
 CANCEL_MISSION = "cancel_mission"
@@ -28,6 +29,7 @@ HELP = "help"
 _ID = r"([A-Za-z0-9][A-Za-z0-9._:-]{1,199})"
 
 _PATTERNS: tuple[tuple[str, re.Pattern[str], bool], ...] = (
+    (SHOW_QUEUE, re.compile(r"^(?:/queue|show (?:the )?queue)$"), False),
     (STATUS, re.compile(r"^(?:/status|status|show status)$"), False),
     (
         LIST_MISSIONS,
@@ -140,6 +142,7 @@ __all__ = [
     "REPEAT",
     "RESUME_MISSION",
     "SHOW_MISSION",
+    "SHOW_QUEUE",
     "STATUS",
     "UNMUTE",
     "is_command",

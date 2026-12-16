@@ -63,6 +63,7 @@ class CommandService:
             router.LIST_MISSIONS: self._list_missions,
             router.SHOW_MISSION: self._show_mission,
             router.LIST_TASKS: self._list_tasks,
+            router.SHOW_QUEUE: self._show_queue,
             router.PAUSE_MISSION: self._pause,
             router.RESUME_MISSION: self._resume,
             router.CANCEL_MISSION: self._cancel,
@@ -113,6 +114,24 @@ class CommandService:
         )
 
     # -- commands -------------------------------------------------------
+    def _show_queue(self, command: Command, conversation_id: str) -> CommandOutcome:
+        queue = self.store.work_queue(limit=3)
+        groups = queue["groups"]
+        if not any(group["total"] for group in groups.values()):
+            return CommandOutcome(text="The work queue is empty.", data=queue)
+        counts = ", ".join(
+            f"{group['total']} {name.replace('_', ' ')}"
+            for name, group in groups.items()
+        )
+        lines = [f"Work queue: {counts}."]
+        rows = [row for group in groups.values() for row in group["rows"]]
+        for row in rows[:3]:
+            status = row["status"].replace("_", " ")
+            detail = row["reason"][:160] or row["stage"]
+            label = status if detail.lower() == status else f"{status}, {detail}"
+            lines.append(f"{row['title'][:120]} — {label}.")
+        return CommandOutcome(text="\n".join(lines), data=queue)
+
     def _status(self, command: Command, conversation_id: str) -> CommandOutcome:
         counts = self.store.counts()
         missions = self.store.list_missions(limit=200)
@@ -356,7 +375,7 @@ class CommandService:
         return CommandOutcome(
             text=(
                 "Deterministic commands (handled locally, no model call):\n"
-                "/status · /missions · /mission <id> · /tasks\n"
+                "/status · /queue (show queue) · /missions · /mission <id> · /tasks\n"
                 "/pause [mission-id] · /resume [mission-id]\n"
                 "/cancel [mission-id] confirm · /repeat · /mute · /unmute · /help\n"
                 "Anything else is interpreted by the supervisor."
@@ -370,6 +389,7 @@ def command_kinds() -> list[str]:
         router.LIST_MISSIONS,
         router.SHOW_MISSION,
         router.LIST_TASKS,
+        router.SHOW_QUEUE,
         router.PAUSE_MISSION,
         router.RESUME_MISSION,
         router.CANCEL_MISSION,

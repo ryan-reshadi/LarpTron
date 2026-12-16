@@ -105,6 +105,8 @@ class TestMissionApi:
         work_item_id = body["work_item"]["work_item_id"]
         run_id = body["run_id"]
         assert run_id
+        queued = client.get("/api/work-queue").json()["groups"]["queued"]
+        assert [row["run_id"] for row in queued["rows"]] == [run_id]
         harness.drain()
         detail = client.get(f"/api/work-items/{work_item_id}").json()
         assert detail["work_item"]["title"] == "Add a greeting"
@@ -117,6 +119,10 @@ class TestMissionApi:
         assert [run["run_id"] for run in runs] == [run_id]
         run_detail = client.get(f"/api/runs/{run_id}").json()
         assert run_detail["mission"]["state"] == "accepted"
+        assert run_detail["tasks"]
+        assert all(step["state"] == "done" for step in run_detail["tasks"])
+        groups = client.get("/api/work-queue").json()["groups"]
+        assert all(group["total"] == 0 for group in groups.values())
         assert run_detail["work_item"]["work_item_id"] == work_item_id
         updated = client.patch(
             f"/api/work-items/{work_item_id}",
@@ -132,6 +138,37 @@ class TestMissionApi:
             f"/api/audit?conversation_id={detail['work_item']['conversation_id']}"
         ).json()["events"]
         assert audit
+
+    def test_queue_command_matches_dashboard_across_conversations(
+        self, client: TestClient, harness: Harness
+    ) -> None:
+        store = harness.orchestrator.store
+        first, second = [
+            client.post("/api/conversations", json={}).json()["conversation_id"]
+            for _ in range(2)
+        ]
+        for title, conversation in [
+            ("Make list", first), ("Read draft", second),
+            ("Check dates", first), ("Publish report", second),
+        ]:
+            store.create_work_item(title=title, conversation_id=conversation)
+        dashboard = client.get("/api/work-queue?limit=3").json()
+        before = store.list_queue()
+        for conversation, path, payload in [
+            (first, "messages", {"text": "/queue"}),
+            (second, "messages", {"text": "show queue"}),
+            (second, "speech", {"transcript": "Show the queue."}),
+        ]:
+            result = client.post(f"/api/conversations/{conversation}/{path}",
+                                 json=payload).json()
+            assert result["state"] == "completed" and not result["queued"]
+            assert result["data"]["groups"] == dashboard["groups"]
+            assert "4 open" in result["reply"]
+            titles = [row["title"] for row in dashboard["groups"]["open"]["rows"]]
+            positions = [result["reply"].index(title) for title in titles]
+            assert positions == sorted(positions)
+            assert "Publish report" not in result["reply"]
+        assert store.list_queue() == before
 
     def test_todo_work_item_does_not_start_a_run(
         self, client: TestClient, harness: Harness

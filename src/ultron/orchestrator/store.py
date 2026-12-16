@@ -38,6 +38,7 @@ from ultron.orchestrator.models import (
     ensure_task_move,
     new_id,
 )
+from ultron.orchestrator.work_queue import read_work_queue
 
 SCHEMA_VERSION = 4
 DEFAULT_PAGE = 100
@@ -2071,6 +2072,14 @@ class OrchestratorStore:
         ]
 
     # -- queue ----------------------------------------------------------
+    def work_queue(
+        self, limit: int = 20, pages: Mapping[str, int] | None = None
+    ) -> dict[str, Any]:
+        with self._lock:
+            assert self._conn is not None, "orchestrator store is closed"
+            limit = max(1, min(limit, MAX_PAGE))
+            return read_work_queue(self._conn, limit, pages or {})
+
     def enqueue(
         self,
         *,
@@ -2155,7 +2164,7 @@ class OrchestratorStore:
             rows = self._execute(
                 "SELECT * FROM queue_items WHERE lane = ? AND status = 'queued' "
                 "AND available_at <= ? ORDER BY priority DESC, created_at ASC, "
-                "id ASC",
+                "rowid ASC",
                 (lane, now),
             ).fetchall()
             if not rows:

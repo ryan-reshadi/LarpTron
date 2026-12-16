@@ -20,6 +20,7 @@ import {
   Volume2,
 } from 'lucide-react';
 import { orchestratorApi } from '../lib/orchestrator';
+import { WorkQueuePanel } from '../components/Dashboard/WorkQueuePanel';
 import type {
   AgentRun,
   OrchestratorNotification,
@@ -163,6 +164,7 @@ function Card({
 }
 
 export function DashboardPage() {
+  const [queueRefresh, setQueueRefresh] = useState(0);
   const [workItems, setWorkItems] = useState<WorkItem[]>([]);
   const [runs, setRuns] = useState<AgentRun[]>([]);
   const [notifications, setNotifications] = useState<OrchestratorNotification[]>([]);
@@ -188,6 +190,7 @@ export function DashboardPage() {
   const stopSpeech = useSpeechStore((s) => s.stop);
 
   const load = useCallback(async (quiet = false) => {
+    if (!quiet) setQueueRefresh(value => value + 1);
     try {
       const [items, runList, notes, statusData, model, workspace] = await Promise.all([
         orchestratorApi.listWorkItems({ limit: 150 }),
@@ -332,6 +335,7 @@ export function DashboardPage() {
           </button>
         </header>
 
+        <WorkQueuePanel refresh={queueRefresh} />
         {/* Policy + local model strip */}
         <div className="mb-5 grid grid-cols-1 gap-3 md:grid-cols-3">
           <div

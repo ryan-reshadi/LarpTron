@@ -13,7 +13,7 @@ from __future__ import annotations
 
 from typing import Any, Callable, Optional
 
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, HTTPException, Query, Request
 from pydantic import BaseModel, Field
 
 from ultron.orchestrator import Orchestrator, get_orchestrator
@@ -164,6 +164,21 @@ def create_orchestrator_router(
         return {"states": [state.value for state in MissionState]}
 
     # -- work items -----------------------------------------------------
+    @router.get("/api/work-queue")
+    def work_queue(
+        limit: int = Query(20, ge=1, le=500),
+        in_progress: int = Query(0, ge=0, le=2**31 - 1),
+        queued: int = Query(0, ge=0, le=2**31 - 1),
+        waiting: int = Query(0, ge=0, le=2**31 - 1),
+        open_page: int = Query(0, alias="open", ge=0, le=2**31 - 1),
+    ) -> dict[str, Any]:
+        """Current user work across conversations, with zero-based pages per group."""
+        return service().store.work_queue(
+            limit,
+            {"in_progress": in_progress, "queued": queued,
+             "waiting": waiting, "open": open_page},
+        )
+
     @router.get("/api/work-items")
     async def list_work_items(
         conversation_id: str = "",

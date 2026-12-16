@@ -133,11 +133,29 @@ export interface WorkItemDetail {
   run_id?: string;
 }
 
+export type QueueGroup = 'in_progress' | 'queued' | 'waiting' | 'open';
+
+export interface QueueRow {
+  id: string;
+  title: string;
+  run_id: string;
+  status: QueueGroup;
+  stage: string;
+  reason: string;
+  available_at: number | null;
+  updated_at: number;
+}
+
+export interface WorkQueue {
+  groups: Record<QueueGroup, { total: number; page: number; rows: QueueRow[] }>;
+  limit: number;
+}
+
 export interface RunDetail {
   mission: AgentRun;
   work_item?: WorkItem;
   notifications?: OrchestratorNotification[];
-  tasks?: Array<Record<string, unknown>>;
+  tasks?: Array<{ task_id: string; title: string; state: string }>;
   audit?: Array<Record<string, unknown>>;
 }
 
@@ -318,6 +336,11 @@ export const orchestratorApi = {
     return orchestratorRequest<{ work_items: WorkItem[] }>(
       `/api/work-items?${query.toString()}`,
     );
+  },
+  workQueue: (pages: Partial<Record<QueueGroup, number>>) => {
+    const query = new URLSearchParams();
+    for (const [name, page] of Object.entries(pages)) query.set(name, String(page));
+    return orchestratorRequest<WorkQueue>(`/api/work-queue?${query}`);
   },
   getWorkItem: (workItemId: string) =>
     orchestratorRequest<WorkItemDetail>(
