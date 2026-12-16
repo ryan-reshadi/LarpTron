@@ -9,6 +9,7 @@ import pytest
 
 from ultron.orchestrator import (
     indicator_catalog,
+    public_observations,
     question_evidence,
     question_research,
     questions,
@@ -41,7 +42,11 @@ def test_live_catalog_uses_publisher_labels_and_dates(monkeypatch):
             ],
         )
 
-    monkeypatch.setattr(indicator_catalog.httpx, "get", get)
+    monkeypatch.setattr(
+        indicator_catalog,
+        "archive",
+        lambda url, deadline: get(url, deadline).json(),
+    )
     for year in ("2022", "2021"):
         q = f"What was the World Bank sample size of Example in {year}?"
         rows = indicator_catalog.observations(
@@ -55,6 +60,98 @@ def test_date_in_search_result_is_not_a_measurement():
     assert not question_evidence.answers_measure(q, "Lisbon weather data for 2022.")
     assert not question_evidence.answers_measure(q, "Lisbon weather on 2022-05-02.")
     assert question_evidence.answers_measure(q, "On 2022-05-02 it reached 18.8 °C.")
+
+
+@pytest.mark.parametrize("operands,route", [([18, 5], "research"), ([5, 18], "web")])
+def test_agent_first_comparison_checks_operand_order(monkeypatch, operands, route):
+    q = "What is the World Bank population difference (first minus second)?"
+    rows = [
+        {
+            "title": city,
+            "url": f"https://example.org/{city}",
+            "snippet": f"{city} had {value} residents in {year}.",
+            "observation": {
+                "series": "population",
+                "measure": "population",
+                "entity": city,
+                "period": year,
+                "value": value,
+            },
+        }
+        for city, year, value in [("A", "2019", 18), ("B", "2020", 5)]
+    ]
+    monkeypatch.setenv("ULTRON_TOOLS_ALLOWED", "web")
+    monkeypatch.setenv("ULTRON_QUESTION_STRATEGY", "early_agent")
+    monkeypatch.setattr(questions, "_CACHE", {})
+    monkeypatch.setattr(questions, "_data_sources", lambda *_: rows)
+
+    def research(*_):
+        return json.dumps(
+            {
+                "answer": "A (2019) minus B (2020): {result} residents.",
+                "calculation": {"op": "difference", "values": operands},
+                "evidence": [
+                    {"source": i, "quote": row["snippet"]}
+                    for i, row in enumerate(rows, 1)
+                ],
+            }
+        )
+
+    result = questions.answer_question("research", q, None, research=research)
+    assert result.route == route and "13" in result.text and "-13" not in result.text
+    assert len(result.sources) == 2
+
+
+def test_historical_weather_requires_matching_day_and_unit(monkeypatch):
+    q = "Open-Meteo daily maximum temperature (1.25, -3.5), 2012-02-29 in Fahrenheit"
+    body = {
+        "daily": {"time": ["2012-02-29"], "temperature_2m_max": [-2.5]},
+        "daily_units": {"temperature_2m_max": "°C"},
+    }
+    monkeypatch.setattr(public_observations, "fetch_observation", lambda *_: body)
+    resolve = public_observations.resolver(q)
+    (hit,) = resolve(q, time.monotonic() + 1)
+    assert "27.5 °F" in hit["snippet"] and "latitude=1.25" in hit["url"]
+    body["daily"]["time"] = ["2012-03-01"]
+    assert resolve(q, time.monotonic() + 1) == []
+
+
+def test_race_winner_comes_from_position_and_matching_round(monkeypatch):
+    q = "How many laps did the Formula One race winner complete in round 8 in 2014?"
+    race = {
+        "season": "2014",
+        "round": "8",
+        "raceName": "Example Grand Prix",
+        "Results": [{"position": "3", "laps": "48"}, {"position": "1", "laps": "50"}],
+    }
+    monkeypatch.setattr(
+        public_observations,
+        "archive",
+        lambda *_: {"MRData": {"RaceTable": {"Races": [race]}}},
+    )
+    resolve = public_observations.resolver(q)
+    (hit,) = resolve(q, time.monotonic() + 1)
+    assert hit["observation"]["value"] == 50
+    assert "/2014/8/" in hit["url"]
+    race["round"] = "9"
+    assert resolve(q, time.monotonic() + 1) == []
+
+
+def test_archive_retries_transient_errors_and_reuses_a_successful_response(monkeypatch):
+    calls = []
+
+    def handle(request):
+        calls.append(request.url)
+        return httpx.Response(503 if len(calls) == 1 else 200, json={"observed": 5})
+
+    monkeypatch.setattr(public_observations, "_ARCHIVES", {})
+    with httpx.Client(transport=httpx.MockTransport(handle)) as client:
+        monkeypatch.setattr(public_observations, "_publisher_client", lambda: client)
+        for _ in range(2):
+            assert public_observations.archive(
+                "https://example.org/archive", time.monotonic() + 1
+            ) == {"observed": 5}
+    assert len(calls) == 2
 
 
 @pytest.mark.parametrize("seed", [71023, 103, 723099])

@@ -12,6 +12,8 @@ from functools import lru_cache
 
 import httpx
 
+from ultron.orchestrator.public_observations import archive
+
 _BASE = "https://api.worldbank.org/v2"
 _STOP = set(
     (
@@ -94,22 +96,37 @@ def observations(question, provider, deadline, complete):
     )
     if not 1 <= len(countries) <= 2:
         return []
-    options = candidates(question)
+    # Common measure names differ from the publisher's display labels. Resolve
+    # whole measure phrases, so e.g. rural population never selects the total.
+    aliases = {
+        "resident population": "Population, total",
+        "total population": "Population, total",
+        "population": "Population, total",
+        "gdp at current prices": "GDP (current US$)",
+        "nominal gdp": "GDP (current US$)",
+    }
+    subjects = re.findall(
+        r"\bworld bank(?:'s)?\s+([\w ,().$²-]+?)\s+(?:of|in|for)\s+",
+        question,
+        re.I,
+    )
+    if len({s.casefold() for s in subjects}) > 1:
+        return []
+    phrase = subjects[0].strip().casefold() if subjects else ""
+    canonical = aliases.get(phrase, phrase).casefold()
+    exact = [
+        (code, label)
+        for code, label in _index("indicator")
+        if canonical
+        and canonical in {label.casefold(), label.split(" (")[0].casefold()}
+    ]
+    options = exact if len(exact) == 1 else candidates(question)
     if not options:
         return []
     # An explicitly named series can be resolved against the live catalog
     # without spending a model turn on an identifier the publisher supplied.
-    prefix = question[: countries[0][0]]
-    subject = re.search(r"\bworld bank(?:'s)? (.+?) (?:of|in|for) $", prefix, re.I)
-    matches = [
-        entry
-        for entry in options
-        if subject
-        and subject[1].casefold()
-        in {entry[1].casefold(), entry[1].split(" (")[0].casefold()}
-    ]
-    if len(matches) == 1:
-        indicator, label = matches[0]
+    if len(exact) == 1:
+        indicator, label = exact[0]
     else:
         menu = "\n".join(f"{i}. {label}" for i, (_, label) in enumerate(options, 1))
         raw = complete(
@@ -143,28 +160,41 @@ def observations(question, provider, deadline, complete):
         )
         if deadline <= time.monotonic():
             break
-        resp = httpx.get(url, timeout=min(3, deadline - time.monotonic()))
-        resp.raise_for_status()
-        payload = resp.json()
+        series_url = (
+            f"{_BASE}/country/{code}/indicator/{indicator}?format=json&per_page=100"
+        )
+        payload = archive(series_url, deadline)
         if not isinstance(payload, list) or len(payload) != 2 or not payload[1]:
             continue
-        row = payload[1][0]
+        row = next(
+            (
+                item
+                for item in payload[1]
+                if (not year or item["date"] == year) and item.get("value") is not None
+            ),
+            None,
+        )
         if (
-            row.get("countryiso3code") != code
+            not row
+            or row.get("countryiso3code") != code
             or row["indicator"]["id"] != indicator
             or (year and row["date"] != year)
             or type(row.get("value")) not in (float, int)
         ):
             continue
-        line = (
-            f"{row['country']['value']} — {row['indicator']['value']} "
-            f"({row['date']}): {row['value']:,}."
+        display = (
+            f"{row['value']:,.2f}" if "current US$" in label else f"{row['value']:,}"
+        )
+        heading = (
+            f"{row['country']['value']} — {row['indicator']['value']} ({row['date']})"
         )
         hits.append(
             {
                 "title": "World Bank · " + row["indicator"]["value"],
                 "url": url,
-                "snippet": line,
+                "archive_url": series_url,
+                "snippet": f"{heading}: {row['value']:,}.",
+                "display": f"{heading}: {display}.",
                 "observation": {
                     "series": indicator,
                     "period": row["date"],
@@ -174,4 +204,4 @@ def observations(question, provider, deadline, complete):
                 },
             }
         )
-    return hits
+    return hits if len(hits) == len(countries) else []

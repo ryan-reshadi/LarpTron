@@ -38,6 +38,14 @@ does not establish the scope, measure or meaning of a code, return null."""
 _NUM = re.compile(r"(?<![\w.])-?\d+(?:,\d{3})*(?:\.\d+)?(?!\w)")
 _READERS = ThreadPoolExecutor(max_workers=4, thread_name_prefix="question-source")
 
+OBSERVATION_PROMPT = """Read the question and publisher observations from the file.
+Use only these data. For a comparison return JSON with "answer" (use {result},
+units, entities and both dates), "calculation" (op: difference, sum, or percent;
+values: the two observed numbers in question order), and "evidence" (one entry
+per source, with its 1-based source number and an exact quote from its snippet).
+Percent means 100 times the first value divided by the second. If the data do
+not support the requested comparison, return null."""
+
 
 def passages(question, hits):
     """Number short passages so the local model only has to select an index."""
@@ -96,8 +104,7 @@ def _numbers(text):
     return {s.replace(",", "") for s in _NUM.findall(text)}
 
 
-def compare_observations(question, hits):
-    """Compare two selected observations only when semantics and order are explicit."""
+def _comparison(question, hits):
     if len(hits) != 2 or not all("observation" in h for h in hits):
         return None
     first, second = (h["observation"] for h in hits)
@@ -114,15 +121,48 @@ def compare_observations(question, hits):
     elif "combined total" in wording or "sum of" in wording:
         value = a + b
         operation = "Sum"
+    elif (
+        re.search(r"\bwhat (?:percent|percentage) (?:was|is|were|are)\b", wording)
+        and " of " in wording
+        and b
+    ):
+        value = 100 * a / b
+        operation = "Percentage"
     else:
         return None
+    return operation, (a, b), value
+
+
+def compare_observations(question, hits):
+    """Compare two selected observations only when semantics and order are explicit."""
+    calculation = _comparison(question, hits)
+    if calculation is None:
+        return None
+    operation, _, value = calculation
+    first, second = (h["observation"] for h in hits)
     answer = (
         f"{operation} in {first['measure']} for {first['entity']} "
         f"({first['period']}) and {second['entity']} ({second['period']}): "
         f"{value:,.2f}".rstrip("0").rstrip(".")
-        + "."
+        + ("%." if operation == "Percentage" else ".")
     )
     return answer, [{"title": h["title"], "url": h["url"]} for h in hits]
+
+
+def confirms_comparison(question, hits, raw, checked):
+    """Cross-check the model's calculation against the selected publisher records."""
+    reference = _comparison(question, hits)
+    if reference is None:
+        return True
+    operation, operands, _ = reference
+    plan = json.loads(raw).get("calculation") or {}
+    expected_op = {"Difference": "difference", "Sum": "sum", "Percentage": "percent"}
+    return (
+        plan.get("op") == expected_op[operation]
+        and tuple(Decimal(str(v)) for v in plan.get("values", [])) == operands
+        and {h["url"] for h in hits} <= {ref["url"] for ref in checked[1]}
+        and all(h["observation"]["period"] in checked[0] for h in hits)
+    )
 
 
 def verify(raw, hits):

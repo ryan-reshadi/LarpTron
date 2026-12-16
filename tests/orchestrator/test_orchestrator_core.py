@@ -452,6 +452,17 @@ class TestProvidersAndCost:
 
 
 class TestModelRotation:
+    def test_research_cooldown_is_separate_from_missions(self, store):
+        model = ModelEntry(provider="opencode", model="free", cost_class=COST_FREE)
+        registry = ModelRegistry([model], store=store)
+        research = registry.research_registry()
+        research.mark_unavailable(
+            model, "research rate limit", retry_after_seconds=3600
+        )
+        assert not registry.research_registry().is_available(model)
+        assert registry.is_available(model)
+        assert research.is_available(model, now=research.state_of(model)["retry_after"])
+
     def test_a_failed_model_rotates_to_the_next_eligible_one(
         self, store: OrchestratorStore, tmp_path: Path
     ) -> None:

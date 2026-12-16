@@ -19,6 +19,7 @@ import httpx
 from ultron.orchestrator import (
     entity_facts,
     indicator_catalog,
+    public_observations,
     question_evidence,
     question_research,
 )
@@ -238,7 +239,22 @@ If unsure output SEARCH. Never output an answer. Keep both dates for comparisons
 def _data_sources(question, provider, deadline):
     if time.monotonic() >= deadline:
         return []
-    match = entity_facts.slots(question)
+    resolver = public_observations.resolver(question)
+    if resolver:
+        try:
+            return resolver(question, deadline)
+        except (
+            TimeoutError,
+            httpx.HTTPError,
+            ValueError,
+            IndexError,
+            KeyError,
+            TypeError,
+        ):
+            return []
+    match = (
+        None if "world bank" in question.casefold() else entity_facts.slots(question)
+    )
     if match:
         try:
             records = entity_facts.lookup(match[2], match[1], deadline)
@@ -393,7 +409,10 @@ def answer_question(route, question, provider: LocalModelProvider, *, research=N
             re.I,
         )
     )
-    if not immediate_agent and strategy == "model_first":
+    direct_source = "world bank" in question.casefold() or public_observations.resolver(
+        question
+    )
+    if direct_source or (not immediate_agent and strategy == "model_first"):
         job = _DATA_POOL.submit(_data_sources, question, provider, deadline)
         try:
             data_hits = measured(
@@ -442,7 +461,9 @@ def answer_question(route, question, provider: LocalModelProvider, *, research=N
         try:
             if actor == "research":
                 instructions = (
-                    question_evidence.PROMPT
+                    question_evidence.OBSERVATION_PROMPT
+                    if len(hits) == 2 and all("observation" in h for h in hits)
+                    else question_evidence.PROMPT
                     + ' For more evidence return {"search":"precise public query"}.'
                 )
                 raw = measured(
@@ -489,7 +510,13 @@ def answer_question(route, question, provider: LocalModelProvider, *, research=N
                     220,
                 )
             checked = question_evidence.verify(raw, hits)
-            if checked and question_evidence.answers_measure(question, checked[0]):
+            if (
+                checked
+                and question_evidence.answers_measure(question, checked[0])
+                and question_evidence.confirms_comparison(
+                    question, data_hits, raw, checked
+                )
+            ):
                 return checked
             return None
         except question_research.ResearchUnavailable as exc:
@@ -500,6 +527,14 @@ def answer_question(route, question, provider: LocalModelProvider, *, research=N
 
     verified = question_evidence.compare_observations(question, data_hits)
     actor = "web"
+    if immediate_agent and verified:
+        # Agent-first mode can explain a comparison using publisher observations.
+        # Keep the direct calculation if the model times out or omits evidence.
+        trace["delegation_reason"] = "multi_step"
+        proposed = attempt("research", min(deadline, time.monotonic() + 15))
+        if proposed:
+            verified = proposed
+            actor = "research"
     if (
         route != "research"
         and len(data_hits) == 1
@@ -509,7 +544,9 @@ def answer_question(route, question, provider: LocalModelProvider, *, research=N
         )
     ):
         row = data_hits[0]
-        verified = row["snippet"], [{"title": row["title"], "url": row["url"]}]
+        verified = row.get("display", row["snippet"]), [
+            {"title": row["title"], "url": row["url"]}
+        ]
     if route != "research" and not verified:
         options = question_evidence.passages(question, hits)
         if options:

@@ -135,9 +135,15 @@ class ModelRegistry:
         entries: Iterable[ModelEntry],
         *,
         store: Any = None,
+        state_prefix: str = "",
     ) -> None:
         self._entries: list[ModelEntry] = list(entries)
         self._store = store
+        self._state_prefix = state_prefix
+
+    def research_registry(self) -> ModelRegistry:
+        """Use the same catalog with cooldowns for the private research service."""
+        return ModelRegistry(self._entries, store=self._store, state_prefix="research:")
 
     @classmethod
     def from_file(cls, path: str, *, store: Any = None) -> ModelRegistry:
@@ -170,7 +176,10 @@ class ModelRegistry:
         if self._store is None:
             return {"status": "unknown"}
         for row in self._store.provider_states():
-            if row["provider"] == entry.provider and row["model"] == entry.model:
+            if (
+                row["provider"] == self._state_prefix + entry.provider
+                and row["model"] == entry.model
+            ):
                 return row
         return {"status": "unknown", "reason": "", "retry_after": 0.0}
 
@@ -192,7 +201,7 @@ class ModelRegistry:
     ) -> None:
         if self._store is not None:
             self._store.record_provider_state(
-                entry.provider,
+                self._state_prefix + entry.provider,
                 entry.model,
                 status="unavailable",
                 reason=reason,
@@ -202,7 +211,7 @@ class ModelRegistry:
     def mark_available(self, entry: ModelEntry) -> None:
         if self._store is not None:
             self._store.record_provider_state(
-                entry.provider, entry.model, status="ok", reason=""
+                self._state_prefix + entry.provider, entry.model, status="ok", reason=""
             )
 
     def record_capability(self, entry: ModelEntry, results: Mapping[str, Any]) -> None:

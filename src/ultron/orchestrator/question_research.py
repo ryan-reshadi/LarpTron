@@ -25,7 +25,8 @@ class ResearchUnavailable(ValueError):
 def research(supervisor, command, system, payload, deadline):
     if supervisor is None or supervisor.runtime_factory is None:
         raise ResearchUnavailable("runtime_unconfigured")
-    entries = supervisor.registry.eligible(
+    registry = supervisor.registry.research_registry()
+    entries = registry.eligible(
         policy=supervisor.policy, **capability_requirements("researcher")
     )
     if not entries:
@@ -74,7 +75,7 @@ def research(supervisor, command, system, payload, deadline):
                         )
                         result = runtime.run(request, token=token)
                         if result.ok:
-                            supervisor.registry.mark_available(entry)
+                            registry.mark_available(entry)
                             return result.text
                         message = result.error.lower()
                         quota = any(
@@ -83,8 +84,10 @@ def research(supervisor, command, system, payload, deadline):
                         )
                         if not quota:
                             raise ResearchUnavailable("agent_unavailable")
-                        supervisor.registry.mark_unavailable(
-                            entry, "research rate limit"
+                        registry.mark_unavailable(
+                            entry,
+                            "research rate limit",
+                            retry_after_seconds=result.retry_after_seconds or 60.0,
                         )
                     finally:
                         timer.cancel()
