@@ -1,7 +1,9 @@
 """Run the research model with read access to one temporary evidence file."""
 
+import math
 import tempfile
 import time
+from dataclasses import dataclass
 from pathlib import Path
 from threading import Timer
 
@@ -21,6 +23,35 @@ from ultron.orchestrator.runtime import (
 class ResearchUnavailable(ValueError):
     """A short, auditable reason for local fallback."""
 
+    def __init__(self, reason, retry_after=0):
+        super().__init__(reason)
+        self.retry_after = retry_after
+
+
+@dataclass(frozen=True)
+class ResearchReply:
+    text: str
+    model: str
+    attempts: int
+
+
+def _unavailable(registry, policy, reason):
+    """Report the earliest eligible reset without exposing provider messages."""
+    now = time.time()
+    resets = []
+    for entry in registry.eligible(
+        policy=policy, now=math.inf, **capability_requirements("researcher")
+    ):
+        state = registry.state_of(entry)
+        reset = float(state.get("retry_after") or 0)
+        if state.get("reason") == "research rate limit" and now < reset < math.inf:
+            resets.append(reset)
+        else:
+            return ResearchUnavailable(reason)
+    if resets:
+        return ResearchUnavailable("rate_limited", math.ceil(min(resets) - now))
+    return ResearchUnavailable(reason)
+
 
 def research(supervisor, command, system, payload, deadline):
     if supervisor is None or supervisor.runtime_factory is None:
@@ -30,7 +61,7 @@ def research(supervisor, command, system, payload, deadline):
         policy=supervisor.policy, **capability_requirements("researcher")
     )
     if not entries:
-        raise ResearchUnavailable("no_eligible_model")
+        raise _unavailable(registry, supervisor.policy, "no_eligible_model")
     try:
         with tempfile.TemporaryDirectory(prefix="ultron-question-") as workspace:
             (Path(workspace) / RESEARCH_EVIDENCE_FILE).write_text(
@@ -46,7 +77,7 @@ def research(supervisor, command, system, payload, deadline):
                 evidence_only=True,
             ) as server:
                 quota = False
-                for entry in entries:
+                for attempt, entry in enumerate(entries, 1):
                     remaining = deadline - time.monotonic()
                     if remaining < 0.5:
                         break
@@ -76,7 +107,7 @@ def research(supervisor, command, system, payload, deadline):
                         result = runtime.run(request, token=token)
                         if result.ok:
                             registry.mark_available(entry)
-                            return result.text
+                            return ResearchReply(result.text, entry.label, attempt)
                         message = result.error.lower()
                         quota = any(
                             term in message
@@ -92,6 +123,8 @@ def research(supervisor, command, system, payload, deadline):
                     finally:
                         timer.cancel()
                         runtime.close()
-                raise ResearchUnavailable("rate_limited" if quota else "deadline")
+                raise _unavailable(
+                    registry, supervisor.policy, "rate_limited" if quota else "deadline"
+                )
     except (ProviderUnavailable, RuntimeUnavailable, httpx.HTTPError, OSError) as exc:
         raise ResearchUnavailable("runtime_unavailable") from exc

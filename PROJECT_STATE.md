@@ -2,7 +2,7 @@
 
 Canonical checkpoint for the next agent. Update this file at every milestone.
 
-**Last updated:** 2026-12-15
+**Last updated:** 2026-12-16
 **Branch:** `main`
 **Mission:** `docs/OPENULTRON_MISSION.md` (authoritative specification)
 **Working tree:** OpenUltron orchestrator, standalone CIM, tests, docs, a local
@@ -10,6 +10,44 @@ web page and example configuration are present. Earlier worker/broker
 milestones are committed and unchanged.
 
 ## Current phase
+
+- Hosted research (2026-12-16) — Run
+  `python -m scripts.benchmark_remote_research` from the project environment
+  with fresh public questions on standard input, one per line. This starts an
+  isolated HUD API using the configured catalog. It stops on exhausted quota.
+  Respect the reported cooldown before restarting an isolated benchmark,
+  since each isolated API has its own temporary provider-state database.
+  The harness counts only uncached, cited research replies from an identified
+  hosted model in under ten seconds. Review the cited passages for accuracy
+  and completeness separately. The structured benchmark cannot establish
+  this result.
+- Live result — Three initial HUD questions, one diagnostic probe and four
+  fresh HUD questions after cooldown yielded zero hosted completions. All
+  ten configured free OpenCode models reported a usage limit again after
+  their individual retry windows. The earliest new retry was around 15:21
+  Pacific on December 16, not a guaranteed quota reset. The regression run
+  passed 733 tests with two skips. No live hosted accuracy claim is supported.
+- Public research (2026-12-16) — The HUD question path supports up to two
+  model-requested follow-up searches within its original deadline. The local
+  and OpenCode paths retain source numbering and verify quotes and operands.
+  A separate reader follows source field labels or a named relationship in
+  a passage, then asks the local model to select a cited chain. Ambiguous
+  numerical definitions can produce a clarification.
+- The structured benchmark (seed 8621522187678974161) scored 99/100 single
+  lookups and 96/100 comparisons before the final reader changes. Five grading
+  requests timed out. Three passed on regrade and two matched the World Bank
+  CSV archive. This benchmark exercises structured sources only.
+- Next evaluation — Test unfamiliar questions against independent sources
+  and score complete answers separately from partial quotes and clarifications.
+  Check selection under slow local inference and incomplete search results.
+  The follow-up loop has fixture coverage for both providers. Live remote
+  multi-step completion remains unverified.
+- Live evidence quality varied across cold runs. Six relationship questions
+  produced sourced answers in one isolated HUD run. In the final explanation
+  check, wet sand and onions were answered, while seasonal leaf loss remained
+  unresolved. An earlier run had selected a passage about leaf color. Test
+  the same questions repeatedly with a cold cache and check the requested
+  relationship before treating the answer as correct.
 
 - OpenUltron orchestrator: **implemented** in `src/ultron/orchestrator/`.
   Supervisor, implementer and reviewer are separate model sessions; missions run

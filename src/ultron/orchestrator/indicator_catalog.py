@@ -106,6 +106,10 @@ def _observation_rows(url, code, indicator, year, deadline):
             raise
     except (TimeoutError, httpx.TransportError):
         pass
+    return _bulk_observation(code, indicator, year, deadline)
+
+
+def _bulk_observation(code, indicator, year, deadline):
     bulk_url = f"{_BASE}/en/indicator/{indicator}?downloadformat=csv"
     try:
         series = archive(bulk_url, deadline, loader=_bulk_series)
@@ -175,6 +179,132 @@ def candidates(question):
             if _terms(label) & query
         )
     )
+
+
+def _share_candidate(question, query):
+    """Find a unique close match for semantic review, never for direct use."""
+
+    def roots(words):
+        return {
+            "population"
+            if word in {"people", "individuals", "persons"}
+            else re.sub(r"(?:ing|ed|s)$", "", word)
+            if len(word) >= 5
+            else word
+            for word in words
+            if len(word) >= 3
+        }
+
+    wanted = roots(query)
+    # Keep the requested denominator separate from the action. An aggregate
+    # can otherwise score well on the action while losing the population.
+    scope = re.search(
+        r"\b(?:percent(?:age)?|share|fraction|proportion)\s+of\s+"
+        r"(?:all |the )?([a-z]{3,}s\b|[a-z]+(?: [a-z]+){0,3}?"
+        r"(?= (?:in|within|across)\b))",
+        question,
+        re.I,
+    )
+    group = roots(_terms(scope[1])) if scope else set()
+    ranked = []
+    for code, label in _index("indicator"):
+        if "%" not in label or re.search(
+            r"\d|[,;]|\b(?:excluding|except|including)\b", label, re.I
+        ):
+            continue
+        head, _, unit = label.partition(" (")
+        topic = roots(_terms(head))
+        denominator = roots(_terms(unit) - {"total"})
+        terms = topic | denominator
+        common = wanted & terms
+        if (
+            not group <= terms
+            or not wanted & topic
+            or len(common) < 2
+            or len(wanted - terms) > 2
+            or len(terms - wanted) > 2
+        ):
+            continue
+        ranked.append((len(common) * 3 - len(terms - wanted), code, label))
+    ranked.sort(reverse=True)
+    if not ranked or (len(ranked) > 1 and ranked[0][0] == ranked[1][0]):
+        return None
+    return ranked[0][1:]
+
+
+def discover(question, deadline, provider=None, complete=None):
+    """Resolve unbranded queries only when the live catalog has a unique match."""
+    years = re.findall(r"\b(?:19|20)\d\d\b", question)
+    if len(years) > 1 or re.findall(r"\d+", question) != years:
+        return []
+    if not years and (
+        not re.search(
+            r"\b(?:percent(?:age)?|proportion|share|fraction|latest|current)\b",
+            question,
+            re.I,
+        )
+        or re.search(
+            r"\b(?:was|were|had|did|ever|previous|last|since|before|after|will|projected|forecast|historical)\b",
+            question,
+            re.I,
+        )
+    ):
+        return []
+    locations = [
+        (code, name)
+        for code, name in _index("country")
+        if re.search(r"\b" + re.escape(name) + r"\b", question, re.I)
+    ]
+    if len(locations) != 1 or time.monotonic() >= deadline:
+        return []
+    country, name = locations[0]
+    query = _terms(re.sub(re.escape(name) + r"(?:['’]s)?", "", question, flags=re.I))
+    wants_share = bool(
+        query & {"percent", "percentage", "share", "proportion", "fraction"}
+        or "%" in question
+    )
+    query -= set(
+        "percent percentage share proportion fraction latest did does do had has have "
+        "were are which what during year".split()
+    )
+    matches = []
+    for indicator, label in _index("indicator"):
+        if ("%" in label) != wants_share:
+            continue
+        head, _, unit = label.partition(" (")
+        topics = _terms(head)
+        if len(topics) < 2 or not topics <= query:
+            continue
+        if len(query - topics) > 2:
+            continue
+        if wants_share and _terms(unit) - topics - {"total"}:
+            continue
+        matches.append((indicator, label))
+    approximate = False
+    if not matches and wants_share and provider and complete:
+        candidate = _share_candidate(question, query)
+        if candidate:
+            matches.append(candidate)
+            approximate = True
+    if len(matches) != 1:
+        return []
+    indicator, label = matches[0]
+    if approximate or query - _terms(label.partition(" (")[0]):
+        if not complete or not provider:
+            return []
+        # Do not infer the meaning of unmatched qualifiers from word overlap.
+        period = years[0] if years else "latest available"
+        decision = complete(
+            provider,
+            "Does the indicator exactly match the question including units and scope? "
+            "Reject any missing subgroup or condition. Return only yes or no.",
+            question + f"\nIndicator: {name}, {period}, {label}",
+            min(deadline, time.monotonic() + 4),
+            4,
+        )
+        if decision.strip().casefold().rstrip(".") != "yes":
+            return []
+    return _records([(0, country, name)], years, indicator, label, deadline)
 
 
 def observations(question, provider, deadline, complete):
@@ -249,8 +379,12 @@ def observations(question, provider, deadline, complete):
         and best_name.casefold() not in label.casefold()
     ):
         return []
-    hits = []
     years = re.findall(r"\b(?:19|20)\d\d\b", question)
+    return _records(countries, years, indicator, label, deadline)
+
+
+def _records(countries, years, indicator, label, deadline, *, shared_series=False):
+    hits = []
     if len(countries) == 1 and len(years) == 2:
         countries = countries * 2
     if len(years) > 1 and len(years) != len(countries):
@@ -262,7 +396,10 @@ def observations(question, provider, deadline, complete):
         )
         if deadline <= time.monotonic():
             break
-        rows, bulk_url = _observation_rows(url, code, indicator, year, deadline)
+        if shared_series:
+            rows, bulk_url = _bulk_observation(code, indicator, year, deadline)
+        else:
+            rows, bulk_url = _observation_rows(url, code, indicator, year, deadline)
         row = next(
             (
                 item
@@ -282,6 +419,8 @@ def observations(question, provider, deadline, complete):
         display = (
             f"{row['value']:,.2f}" if "current US$" in label else f"{row['value']:,}"
         )
+        if "%" in label:
+            display = f"{row['value']:,.2f}%"
         heading = (
             f"{row['country']['value']} — {row['indicator']['value']} ({row['date']})"
         )

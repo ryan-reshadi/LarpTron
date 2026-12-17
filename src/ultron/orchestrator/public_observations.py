@@ -155,6 +155,10 @@ def _hit(url, publisher, metric, unit, entity, period, value):
 
 
 def resolver(question):
+    from ultron.orchestrator import survey_data
+
+    if survey_data.request(question):
+        return survey_data.resolve
     text = question.casefold()
     if re.search(
         r"\b(?:daily (?:maximum|max|high) temp(?:erature)?|"

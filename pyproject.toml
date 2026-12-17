@@ -43,6 +43,7 @@ dependencies = [
     "posthog>=3.0",
     # Process identity and descendant cleanup for the source-checkout GUI.
     "psutil>=5.9",
+    "python-calamine>=0.10,<0.11",
     "python-telegram-bot>=22.8",
     "rich>=13",
     "pygments>=2.20.0",
