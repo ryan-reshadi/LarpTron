@@ -24,7 +24,9 @@ from __future__ import annotations
 import logging
 import math
 import os
+import re
 import time
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from typing import Any
 from urllib.parse import urljoin
 
@@ -35,6 +37,7 @@ from ultron.security.ssrf import check_ssrf
 from ultron.tools._stubs import BaseTool, ToolSpec
 
 logger = logging.getLogger(__name__)
+_SEARCH_POOL = ThreadPoolExecutor(max_workers=4, thread_name_prefix="web-index")
 
 
 YOUCOM_KEYED_SEARCH_URL = "https://api.you.com/v1/search"
@@ -107,6 +110,7 @@ class WebSearchTool(BaseTool):
 
     tool_id = "web_search"
     is_local = False
+    _keyless_retry_at = 0.0
 
     def __init__(
         self,
@@ -362,6 +366,8 @@ class WebSearchTool(BaseTool):
         except httpx.HTTPStatusError as exc:
             status = exc.response.status_code
             if not keyed and status in _KEYLESS_LIMIT_STATUSES:
+                if self._deadline is not None:
+                    WebSearchTool._keyless_retry_at = time.monotonic() + 120
                 raise _WebSearchEngineError(_KEY_UPGRADE_HINT) from exc
             raise _WebSearchEngineError(
                 f"You.com search failed with HTTP {status}"
@@ -375,7 +381,8 @@ class WebSearchTool(BaseTool):
             content=_format_hits(hits) or "No results found.",
             success=True,
             metadata={
-                "num_results": len(hits), "results": hits,
+                "num_results": len(hits),
+                "results": hits,
                 "engine": "youcom",
                 "youcom_tier": "keyed" if keyed else "keyless",
             },
@@ -648,39 +655,142 @@ class WebSearchTool(BaseTool):
             text = text[:max_chars] + "\n\n[Content truncated]"
         return text
 
+    def _search_feed(self, query):
+        """Read only a bounded RSS response. Never follow links in the XML here."""
+        import httpx
+        from lxml import etree
+
+        try:
+            data = bytearray()
+            with httpx.stream(
+                "GET",
+                "https://www.bing.com/search",
+                params={"q": query, "format": "rss"},
+                timeout=min(1.2, self._search_timeout()),
+            ) as response:
+                response.raise_for_status()
+                for chunk in response.iter_bytes(16384):
+                    data.extend(chunk)
+                    if len(data) > 256_000 or time.monotonic() >= self._deadline:
+                        return []
+            parser = etree.XMLParser(
+                resolve_entities=False, no_network=True, load_dtd=False
+            )
+            root = etree.fromstring(bytes(data), parser=parser)
+            if root.tag != "rss" or root.getroottree().docinfo.doctype:
+                return []
+        except (httpx.HTTPError, TimeoutError, etree.XMLSyntaxError, ValueError):
+            return []
+
+        filler = set(
+            "who what when where which how much many the was were does did with "
+            "and for from have has percent percentage share proportion".split()
+        )
+
+        def words(text):
+            return {
+                w.removesuffix("s")
+                for w in re.findall(r"\w{3,}", text.casefold())
+                if w not in filler
+            }
+
+        anchors = words(query)
+        results = []
+        for item in root.findall("channel/item")[:20]:
+            url = (item.findtext("link") or "").strip()
+            title = (item.findtext("title") or "").strip()[:200]
+            snippet = " ".join((item.findtext("description") or "").split())[:600]
+            if not title or not snippet or not url.startswith(("https://", "http://")):
+                continue
+            # Some feeds silently reduce a sentence to its first word.
+            overlap = anchors & words(title + " " + snippet)
+            if len(overlap) >= min(2, len(anchors)) and overlap:
+                results.append(
+                    {"href": url, "title": title, "body": snippet, "feed": "bing_rss"}
+                )
+        return results
+
     def _duckduckgo_search(self, query: str, max_results: int) -> list[dict[str, str]]:
         """Search using DuckDuckGo as fallback."""
         from ddgs import DDGS
 
         if self._deadline is not None:
-            # Some DDGS transports require whole seconds. Ask its existing
-            # multi-engine backend for results inside the conversational budget.
-            ddgs = DDGS(timeout=math.ceil(self._search_timeout()))
+            # DDGS waits for every engine in a combined call. Give slow
+            # providers independent budgets so usable results arrive promptly.
             from ddgs.exceptions import DDGSException
 
+            def search(backend):
+                if backend == "rss":
+                    return self._search_feed(query)
+                try:
+                    engine = DDGS(timeout=min(2, math.ceil(self._search_timeout())))
+                    rows = engine.text(query, max_results=max_results, backend=backend)
+                except (DDGSException, TimeoutError):
+                    return []
+                return [
+                    r
+                    for r in rows
+                    if str(r.get("href") or "").startswith(("https://", "http://"))
+                    and str(r.get("body") or "").strip()
+                ]
+
+            pending = set()
+            raw_results = []
             try:
-                raw_results = ddgs.text(
-                    query, max_results=max_results, backend="yahoo,google,bing,yandex"
-                )
-            except DDGSException as exc:
-                if "no results found" not in str(exc).lower():
-                    raise
-                raw_results = []
-            raw_results = [
-                r for r in raw_results
-                if str(r.get("href") or "").startswith(("https://","http://"))
-            ]
-            if not raw_results and self._deadline - time.monotonic() > 2:
-                other = DDGS(timeout=math.ceil(self._search_timeout()))
-                raw_results = other.text(query, max_results=max_results, backend="auto")
+                # DDGS silently expands a disabled backend into every engine.
+                # Use the public feed explicitly for automatic factual lookups.
+                backends = ["yahoo", "duckduckgo"]
+                if self._engine == "auto":
+                    backends.insert(1, "rss")
+                for backend in backends:
+                    left = self._deadline - time.monotonic()
+                    if left <= 0:
+                        break
+                    pending.add(_SEARCH_POOL.submit(search, backend))
+                    until = (
+                        self._deadline
+                        if backend == "duckduckgo"
+                        else min(
+                            self._deadline,
+                            time.monotonic() + (0.6 if raw_results else 0.85),
+                        )
+                    )
+                    while pending and time.monotonic() < until:
+                        done, pending = wait(
+                            pending,
+                            timeout=max(0, until - time.monotonic()),
+                            return_when=FIRST_COMPLETED,
+                        )
+                        for job in done:
+                            raw_results.extend(job.result())
+                        if raw_results or not done:
+                            break
+                    if raw_results:
+                        if (
+                            backend == "yahoo"
+                            and "rss" in backends
+                            and len(raw_results) < max_results
+                        ):
+                            continue
+                        unique = {}
+                        for row in raw_results:
+                            unique.setdefault(row["href"], row)
+                        raw_results = list(unique.values())[:max_results]
+                        break
+            finally:
+                for job in pending:
+                    job.cancel()
         else:
             raw_results = DDGS().text(query, max_results=max_results)
         results = []
-        for r in raw_results:
+        for r in raw_results[:max_results]:
             title = r.get("title", "Untitled")
             url = r.get("href", "")
             snippet = r.get("body", "")
-            results.append({"title": title, "url": url, "snippet": snippet})
+            row = {"title": title, "url": url, "snippet": snippet}
+            if r.get("feed"):
+                row["feed"] = r["feed"]
+            results.append(row)
 
         return results
 
@@ -754,6 +864,16 @@ class WebSearchTool(BaseTool):
         max_results = params.get("max_results", self._max_results)
         engine = self._resolve_engine()
 
+        if (
+            engine == "youcom"
+            and self._engine == "auto"
+            and not self._youcom_api_key
+            and self._deadline is not None
+            and time.monotonic() < self._keyless_retry_at
+        ):
+            return self._duckduckgo_result(
+                query, max_results, fallback_from=engine, reason=_KEY_UPGRADE_HINT
+            )
         if engine == "duckduckgo":
             return self._duckduckgo_result(query, max_results)
 
@@ -832,6 +952,8 @@ class WebSearchTool(BaseTool):
 
         try:
             hits = self._duckduckgo_search(query, max_results)
+            if any(hit.get("feed") == "bing_rss" for hit in hits):
+                metadata["supplemental_feed"] = "bing_rss"
             metadata["results"] = hits
             return ToolResult(
                 tool_name="web_search",

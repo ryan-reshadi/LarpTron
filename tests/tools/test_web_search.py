@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import sys
-from unittest.mock import MagicMock, patch
+from unittest.mock import MagicMock
 
 import pytest
 
@@ -32,6 +32,60 @@ def _no_ambient_firecrawl_key(monkeypatch):
 
 
 class TestWebSearchTool:
+    def test_short_automatic_results_supplemented_without_disabled_engines(
+        self, monkeypatch, duckduckgo_results
+    ):
+        import time
+        from types import SimpleNamespace
+
+        monkeypatch.setitem(
+            sys.modules, "ddgs.exceptions", SimpleNamespace(DDGSException=RuntimeError)
+        )
+        tool = WebSearchTool(engine="auto", deadline=time.monotonic() + 2)
+        first = duckduckgo_results.text.return_value[0]
+        extra = dict(first, href="https://other.example.org", body="Second result.")
+        monkeypatch.setattr(tool, "_search_feed", lambda query: [first, extra])
+        hits = tool._duckduckgo_search("public question", 12)
+        assert [h["url"] for h in hits] == [first["href"], extra["href"]]
+        assert [
+            call.kwargs["backend"] for call in duckduckgo_results.text.call_args_list
+        ] == ["yahoo"]
+
+    def test_public_feed_rejects_unrelated_entries_and_untrusted_xml(self, monkeypatch):
+        import time
+        from contextlib import contextmanager
+
+        import httpx
+
+        tool = WebSearchTool(engine="auto", deadline=time.monotonic() + 5)
+        body = b"""<rss><channel>
+         <item><title>Population</title><description>Population definition</description>
+         <link>https://example.org/definition</link></item>
+         <item><title>Arcadia census</title>
+         <description>Population of Arcadia</description>
+         <link>https://example.org/data</link></item>
+         <item><title>Arcadia census</title>
+         <description>Population of Arcadia</description>
+         <link>file:///example</link></item>
+         </channel></rss>"""
+
+        @contextmanager
+        def stream(method, url, **kwargs):
+            assert method == "GET" and kwargs["params"]["format"] == "rss"
+            yield httpx.Response(200, content=body, request=httpx.Request(method, url))
+
+        monkeypatch.setattr(httpx, "stream", stream)
+        query = "What is the population of Arcadia?"
+        assert [h["href"] for h in tool._search_feed(query)] == [
+            "https://example.org/data"
+        ]
+        body = b"<!DOCTYPE rss>" + body
+        assert not tool._search_feed(query)
+        body = b"<rss>" + b" " * 260000 + b"</rss>"
+        assert not tool._search_feed(query)
+        body = b"not xml"
+        assert not tool._search_feed(query)
+
     @pytest.fixture
     def duckduckgo_results(self, monkeypatch):
         """Keep fallback tests independent of network access and DDG limits."""
@@ -69,12 +123,41 @@ class TestWebSearchTool:
             result.success and result.metadata["results"][0]["snippet"] == "Evidence."
         )
         assert client.text.call_count == 2
-        assert client.text.call_args.kwargs["backend"] == "auto"
+        first = client.text.call_args_list[0].kwargs["backend"]
+        assert first == "yahoo"
+        assert client.text.call_args.kwargs["backend"] == "duckduckgo"
 
     def test_spec_name_and_category(self):
         tool = WebSearchTool(api_key="test-key")
         assert tool.spec.name == "web_search"
         assert tool.spec.category == "search"
+
+    def test_slow_provider_does_not_block_ready_sources(self, monkeypatch):
+        import time
+        from threading import Event
+
+        import ddgs
+
+        release = Event()
+        finished = Event()
+
+        def search(*args, backend, **kwargs):
+            if backend == "yahoo":
+                release.wait(4)
+                finished.set()
+                return []
+            return [{"href": "https://example.org", "body": "Verified passage."}]
+
+        client = MagicMock()
+        client.text.side_effect = search
+        monkeypatch.setattr(ddgs, "DDGS", MagicMock(return_value=client))
+        tool = WebSearchTool(engine="duckduckgo", deadline=time.monotonic() + 3)
+        try:
+            result = tool.execute(query="example")
+            assert result.success and not finished.is_set()
+            assert result.metadata["results"][0]["snippet"] == "Verified passage."
+        finally:
+            release.set()
 
     def test_spec_requires_api_key_metadata(self):
         tool = WebSearchTool(api_key="test-key")
@@ -124,12 +207,14 @@ class TestWebSearchTool:
             resp.raise_for_status = MagicMock()
             return resp
 
-        with patch.dict("os.environ", {}, clear=True):
-            monkeypatch.setattr(httpx, "get", _get)
-            monkeypatch.delitem(sys.modules, "tavily", raising=False)
-            tool = WebSearchTool(api_key=None)
-            tool._api_key = None
-            result = tool.execute(query="test query")
+        # Clearing all variables loses empty Git config values on Windows.
+        monkeypatch.delenv("TAVILY_API_KEY", raising=False)
+        monkeypatch.delenv("YOUDOTCOM_API_KEY", raising=False)
+        monkeypatch.delenv("OPENJARVIS_WEB_SEARCH_ENGINE", raising=False)
+        monkeypatch.setattr(httpx, "get", _get)
+        monkeypatch.delitem(sys.modules, "tavily", raising=False)
+        tool = WebSearchTool(api_key=None)
+        result = tool.execute(query="test query")
 
         assert result.success is True
         assert result.metadata["engine"] == "youcom"
