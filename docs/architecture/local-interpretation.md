@@ -201,8 +201,8 @@ Canonical API:
   `POST /v1/ultron/speak` (Piper/Kokoro local WAV only),
   `POST /v1/speech/transcribe` (local Whisper), `GET /v1/speech/health` and
   `GET /v1/speech/tts/health` (`cloud: false`). The built frontend is served at
-  `/` with `/ultron` voice HUD, `/dashboard`, `/settings` and `/logs`; embedded
-  `/ui` returns 404.
+  `/` with `/ultron` voice HUD, `/dashboard`, `/settings` and `/logs`; the API
+  `/ui` returns 404, and the HUD has no `/ui` route.
 * Barge-in in `/ultron` truly pauses speech (the current sentence keeps its
   playback offset and the remaining queue stays intact). Resume through the HUD
   or Dashboard button, or say “keep going with your explanation”. Paid/cloud
@@ -228,11 +228,11 @@ See `configs/ultron/examples/local-interpretation.env.example`.
 | `ULTRON_LOCAL_PROMPT_PATH` | empty | Optional alternate template path; empty uses the packaged template |
 | `ULTRON_LOCAL_MAX_RECENT_ENTITIES` | `5` | Bounded recent entity count |
 | `ULTRON_LOCAL_MAX_RELEVANT_ENTITIES` | `10` | Bounded relevant entity count |
-| `ULTRON_LOCAL_COMPACT_CONTEXT` | `false`; `true` when started by `Start Ultron.cmd` | Send only the resolved active Work Item; the latency benchmark requires `1` (preflight fails if disabled) |
+| `ULTRON_LOCAL_COMPACT_CONTEXT` | `false` in config; launcher defaults it to `1` when unset (env file value wins) | Send only the resolved active Work Item; the latency benchmark requires `1` (preflight fails if disabled) |
 
-`GET /api/missions/local-model` reports the configured provider, model, base
-URL, prompt path, limits and last interpretation outcome; `?probe=1` also
-queries Magnitude health.
+`GET /api/local-model` (legacy alias `/api/missions/local-model`) reports the
+configured provider, model, base URL, prompt path, limits and last
+interpretation outcome; `?probe=1` also queries Magnitude health.
 
 The prompt template is `src/ultron/orchestrator/prompts/LOCAL_INTERPRETATION_PROMPT.md`
 and must contain the placeholders `current_datetime`, `timezone`,
@@ -426,7 +426,7 @@ files), `npm run build` succeeded, and `ruff check` is clean. Live smoke on the
 slim server verified `/api/workspace/default` returns `default_project`,
 `C:/Windows` is refused for a to-do with HTTP 409, a runnable item without a
 path resolves the default Git project instead of parking on a permission
-block, TTS health reports Piper or Kokoro, `/ui` is 404, `/agents` redirects to
+block, TTS health reports Piper or Kokoro, API `/ui` is 404, `/agents` redirects to
 `/dashboard`, and the Dashboard exposes project-path editing plus Retry run for
 blocked permission runs.
 

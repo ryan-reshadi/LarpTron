@@ -1,5 +1,14 @@
 # OpenUltron --- Complete Architecture & Overnight Implementation Mission
 
+> **Status note (2026-12-17):** This is the original target specification, kept
+> as a historical design record. The current implementation keeps its
+> orchestrator, CIM, separate-role and fail-safe requirements, with these
+> differences: normal text interpretation runs on local Magnitude/Nemotron,
+> hosted inference is zero-cost only with no paid-authorization path, and the
+> HUD uses `/` Chat, `/ultron` Voice Mode and `/dashboard` (the API `/ui` page was
+> removed). For current behavior, see [`README.md`](../README.md) and
+> [`docs/architecture/openultron.md`](architecture/openultron.md).
+
 **Document type:** Authoritative architecture specification and
 implementation mission\
 **Status:** Target design / implementation directive\

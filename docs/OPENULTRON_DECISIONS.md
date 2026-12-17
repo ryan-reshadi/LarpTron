@@ -3,6 +3,14 @@
 Short records of choices that shape the system. Use the template in the master
 specification for new entries.
 
+> **Status note (2026-12-17):** This is a chronological decision log. Later code
+> supersedes parts of earlier entries: paid inference has no authorization path
+> (zero-cost-only enforcement), the embedded `/ui` page was removed in favor of
+> the `/` Chat and `/ultron` HUD, and the current launcher adds local
+> Magnitude/Nemotron interpretation plus local Whisper/Piper speech. For current
+> behavior, use [`README.md`](../README.md) and
+> [`docs/architecture/openultron.md`](architecture/openultron.md).
+
 ---
 
 ## D-001 Worker protocol is a strict, versioned JSON contract
